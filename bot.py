@@ -67,7 +67,7 @@ class GabiiBot(discord.Client):
         )
 
     async def on_ready(self):
-        print(f"Online: {self.user}")
+        print(f"Online: {self.user}", flush=True)
 
     async def close(self):
         if self.session:
@@ -109,13 +109,34 @@ def get_author(post):
     )[:1800]
 
 
+def log_redirect(response):
+
+    location = response.headers.get("Location")
+
+    if not location:
+        print("Danbooru redirect: missing location", flush=True)
+        return
+
+    try:
+        target = response.url.join(
+            response.url.__class__(location)
+        )
+
+        print(
+            f"Danbooru redirect: {target.host}{target.path}",
+            flush=True
+        )
+
+    except (ValueError, TypeError):
+        print("Danbooru redirect: invalid destination", flush=True)
+
+
 async def tag_autocomplete(
     interaction: discord.Interaction,
     current: str
 ):
 
     current = current.lower()
-
     parts = current.split()
 
     if current.endswith(" "):
@@ -157,9 +178,14 @@ async def tag_autocomplete(
                 allow_redirects=False
             ) as response:
 
+                if 300 <= response.status < 400:
+                    log_redirect(response)
+                    return []
+
                 if response.status != 200:
                     print(
-                        f"Autocomplete error: {response.status}"
+                        f"Autocomplete error: {response.status}",
+                        flush=True
                     )
                     return []
 
@@ -283,6 +309,14 @@ async def search_image(interaction, query, clean=False):
             allow_redirects=False
         ) as response:
 
+            if 300 <= response.status < 400:
+                log_redirect(response)
+
+                await error(
+                    "Danbooru redirected the request."
+                )
+                return
+
             if response.status == 403:
                 await error("Danbooru denied access.")
                 return
@@ -300,6 +334,10 @@ async def search_image(interaction, query, clean=False):
                 return
 
             posts = await response.json()
+
+        if not isinstance(posts, list):
+            await error("Unexpected Danbooru response.")
+            return
 
         valid = []
 
@@ -402,6 +440,9 @@ async def search_image(interaction, query, clean=False):
     except discord.HTTPException:
         await error("Discord could not upload the image.")
 
+    except ValueError:
+        await error("Invalid response from Danbooru.")
+
 
 @bot.tree.command(
     name="image",
@@ -464,7 +505,7 @@ async def command_error(interaction, error):
         message = f"Wait {error.retry_after:.1f} seconds."
 
     else:
-        print(type(error).__name__)
+        print(type(error).__name__, flush=True)
         message = "An unexpected error occurred."
 
     if interaction.response.is_done():
