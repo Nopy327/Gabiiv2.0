@@ -20,12 +20,14 @@ API_URL = "https://danbooru.donmai.us/posts.json"
 HELP_TEXT = """
 options:
 
-1. two words like touhou solo
+1. rating:general / rating:sensitive / rating:questionable
+2. two words like touhou solo
+
 
 
 example:
 
-/image touhou chibi
+/image rating:general touhou chibi
 
 i will display a random image from that search
 
@@ -101,6 +103,13 @@ async def search_image(interaction, query, clean=False):
                 message,
                 ephemeral=True
             )
+
+    if tags and tags[0] == "rating:general":
+        tags.pop(0)
+
+    if any(tag.startswith("rating:") for tag in tags):
+        await error("Only rating:general is supported.")
+        return
 
     if not 1 <= len(tags) <= 2:
         await error("Provide one or two tags. Use /help.")
@@ -310,7 +319,7 @@ async def search_image(interaction, query, clean=False):
     guild=guild
 )
 @app_commands.describe(
-    query="Example: touhou solo"
+    query="Example: rating:general touhou solo"
 )
 @app_commands.checks.cooldown(
     1, 5.0,
@@ -333,7 +342,7 @@ async def image(
     guild=guild
 )
 @app_commands.describe(
-    query="Example: touhou solo"
+    query="Example: rating:general touhou solo"
 )
 @app_commands.checks.cooldown(
     1, 5.0,
