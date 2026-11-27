@@ -422,7 +422,16 @@ async def search_image(interaction, tag1, tag2=None, clean=False):
                         filename = f"gabii-{post['id']}.{ext}"
                         embed = discord.Embed(color=0xB69CFF)
                         embed.set_image(url=f'attachment://{filename}')
-                        embed.set_footer(text=' · '.join(tags))
+                        embed.add_field(
+                            name=get_author(post)[:256],
+                            value=f"Score: {post.get('score', 0)} · General",
+                            inline=True
+                        )
+                        embed.add_field(
+                            name="Website",
+                            value=f"[Danbooru](https://danbooru.donmai.us/posts/{post['id']})",
+                            inline=True
+                        )
                         await interaction.followup.send(embed=embed, file=discord.File(buffer, filename=filename))
                         return
                 except (aiohttp.ClientError, asyncio.TimeoutError, UnidentifiedImageError, OSError, ValueError, SyntaxError, Image.DecompressionBombError):
