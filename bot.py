@@ -255,15 +255,40 @@ async def search_image(interaction, query, clean=False):
 
         else:
 
+            artists = post.get("tag_string_artist", "").split()
+
+            artist = ", ".join(
+                name.replace("_", " ")
+                for name in artists
+            ) or "Unknown artist"
+
+            artist = discord.utils.escape_markdown(artist)
+
+            score = post.get("score", 0)
+
+            rating = "General"
+
+            post_url = (
+                f"https://danbooru.donmai.us/posts/{post['id']}"
+            )
+
             embed = discord.Embed(
                 color=0xB69CFF
             )
 
-            embed.set_image(url=url)
-
-            embed.set_footer(
-                text=" · ".join(tags)
+            embed.add_field(
+                name=artist[:256],
+                value=f"Score: {score} · {rating}",
+                inline=True
             )
+
+            embed.add_field(
+                name="Website",
+                value=f"[Danbooru]({post_url})",
+                inline=True
+            )
+
+            embed.set_image(url=url)
 
             await interaction.followup.send(
                 embed=embed
