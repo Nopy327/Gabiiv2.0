@@ -15,13 +15,14 @@ GUILD_ID = int(os.environ["GUILD_ID"])
 DANBOORU_USERNAME = os.environ["DANBOORU_USERNAME"]
 DANBOORU_API_KEY = os.environ["DANBOORU_API_KEY"]
 DANBOORU_USER_ID = os.environ["DANBOORU_USER_ID"]
-
 AUTOCOMPLETE_KEY = os.environ["DANBOORU_AUTOCOMPLETE_KEY"]
 
 API_URL = "https://danbooru.donmai.us/posts.json"
 AUTOCOMPLETE_URL = "https://danbooru.donmai.us/autocomplete.json"
 
 autocomplete_cache = {}
+api_lock = asyncio.Lock()
+last_request = 0.0
 
 HELP_TEXT = """
 options:
@@ -53,6 +54,7 @@ class GabiiBot(discord.Client):
         self.session = None
 
     async def setup_hook(self):
+
         self.session = aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=30),
             headers={
@@ -80,10 +82,26 @@ bot = GabiiBot()
 guild = discord.Object(id=GUILD_ID)
 
 
+async def rate_limit():
+    global last_request
+
+    async with api_lock:
+
+        remaining = 1.0 - (
+            time.monotonic() - last_request
+        )
+
+        if remaining > 0:
+            await asyncio.sleep(remaining)
+
+        last_request = time.monotonic()
+
+
 def valid_tag(tag):
     return (
         bool(re.fullmatch(r"[a-z0-9_()-]+", tag))
         and not tag.startswith("-")
+        and tag not in {"or", "and", "not"}
     )
 
 
@@ -128,7 +146,43 @@ def log_redirect(response):
         )
 
     except (ValueError, TypeError):
-        print("Danbooru redirect: invalid destination", flush=True)
+        print("Invalid redirect destination", flush=True)
+
+
+async def fetch_suggestions(term):
+
+    await rate_limit()
+
+    async with bot.session.get(
+        AUTOCOMPLETE_URL,
+        params={
+            "search[query]": term,
+            "search[type]": "tag_query",
+            "limit": 25,
+            "version": 1
+        },
+        auth=aiohttp.BasicAuth(
+            DANBOORU_USERNAME,
+            AUTOCOMPLETE_KEY
+        ),
+        timeout=aiohttp.ClientTimeout(total=2),
+        allow_redirects=False
+    ) as response:
+
+        if 300 <= response.status < 400:
+            log_redirect(response)
+            return None
+
+        if response.status != 200:
+            print(
+                f"Autocomplete error: {response.status}",
+                flush=True
+            )
+            return None
+
+        results = await response.json()
+
+        return results if isinstance(results, list) else None
 
 
 async def tag_autocomplete(
@@ -154,53 +208,28 @@ async def tag_autocomplete(
     if any(not valid_tag(tag) for tag in prefix):
         return []
 
-    now = time.monotonic()
     cached = autocomplete_cache.get(term)
 
-    if cached and now - cached[0] < 300:
+    if cached and time.monotonic() - cached[0] < 300:
         results = cached[1]
 
     else:
         try:
-            async with bot.session.get(
-                AUTOCOMPLETE_URL,
-                params={
-                    "search[query]": term,
-                    "search[type]": "tag_query",
-                    "limit": 25,
-                    "version": 1
-                },
-                auth=aiohttp.BasicAuth(
-                    DANBOORU_USERNAME,
-                    AUTOCOMPLETE_KEY
-                ),
-                timeout=aiohttp.ClientTimeout(total=2),
-                allow_redirects=False
-            ) as response:
+            results = await asyncio.wait_for(
+                fetch_suggestions(term),
+                timeout=2.3
+            )
 
-                if 300 <= response.status < 400:
-                    log_redirect(response)
-                    return []
+            if results is None:
+                return []
 
-                if response.status != 200:
-                    print(
-                        f"Autocomplete error: {response.status}",
-                        flush=True
-                    )
-                    return []
+            if len(autocomplete_cache) >= 1000:
+                autocomplete_cache.clear()
 
-                results = await response.json()
-
-                if not isinstance(results, list):
-                    return []
-
-                if len(autocomplete_cache) >= 1000:
-                    autocomplete_cache.clear()
-
-                autocomplete_cache[term] = (
-                    time.monotonic(),
-                    results
-                )
+            autocomplete_cache[term] = (
+                time.monotonic(),
+                results
+            )
 
         except (
             aiohttp.ClientError,
@@ -217,18 +246,12 @@ async def tag_autocomplete(
         if not isinstance(item, dict):
             continue
 
-        tag = (
-            item.get("value")
-            or item.get("name")
-        )
+        tag = item.get("value") or item.get("name")
 
         if not isinstance(tag, str):
             continue
 
-        if not valid_tag(tag):
-            continue
-
-        if tag in prefix:
+        if not valid_tag(tag) or tag in prefix:
             continue
 
         value = " ".join(prefix + [tag])
@@ -269,6 +292,7 @@ async def search_image(interaction, query, clean=False):
     tags = query.lower().strip().split()
 
     async def error(message):
+
         if interaction.response.is_done():
             await interaction.followup.send(
                 message,
@@ -291,9 +315,8 @@ async def search_image(interaction, query, clean=False):
     await interaction.response.defer(thinking=True)
 
     params = {
-        "tags": f"rating:general {' '.join(tags)}",
-        "limit": 30,
-        "random": "true"
+        "tags": f"rating:general {' '.join(tags)} random:5",
+        "limit": 5
     }
 
     auth = aiohttp.BasicAuth(
@@ -302,6 +325,9 @@ async def search_image(interaction, query, clean=False):
     )
 
     try:
+
+        await rate_limit()
+
         async with bot.session.get(
             API_URL,
             params=params,
@@ -311,10 +337,7 @@ async def search_image(interaction, query, clean=False):
 
             if 300 <= response.status < 400:
                 log_redirect(response)
-
-                await error(
-                    "Danbooru redirected the request."
-                )
+                await error("Danbooru redirected the request.")
                 return
 
             if response.status == 403:
@@ -364,12 +387,14 @@ async def search_image(interaction, query, clean=False):
                 continue
 
             if clean:
+
                 url = post.get("file_url")
 
                 if (post.get("file_size") or 0) > max_size:
                     continue
 
             else:
+
                 url = (
                     post.get("large_file_url")
                     or post.get("file_url")
@@ -384,41 +409,53 @@ async def search_image(interaction, query, clean=False):
             await error("No matching image found.")
             return
 
-        post, url = random.choice(valid)
+        random.shuffle(valid)
 
         if clean:
 
-            async with bot.session.get(url) as response:
+            for post, url in valid:
 
-                if response.status != 200:
-                    await error("Image download failed.")
-                    return
+                async with bot.session.get(url) as response:
 
-                buffer = io.BytesIO()
+                    if response.status != 200:
+                        continue
 
-                async for chunk in response.content.iter_chunked(65536):
+                    buffer = io.BytesIO()
+                    oversized = False
 
-                    buffer.write(chunk)
+                    async for chunk in response.content.iter_chunked(65536):
 
-                    if buffer.tell() > max_size:
-                        await error("Image exceeds the upload limit.")
-                        return
+                        buffer.write(chunk)
 
-            buffer.seek(0)
+                        if buffer.tell() > max_size:
+                            oversized = True
+                            break
 
-            filename = f"{post['id']}.{post['file_ext']}"
-            author = get_author(post)
+                    if oversized or buffer.tell() == 0:
+                        buffer.close()
+                        continue
 
-            await interaction.followup.send(
-                content=f"Author: {author}",
-                file=discord.File(
-                    buffer,
-                    filename=filename
-                ),
-                allowed_mentions=discord.AllowedMentions.none()
-            )
+                buffer.seek(0)
+
+                filename = f"{post['id']}.{post['file_ext']}"
+                author = get_author(post)
+
+                await interaction.followup.send(
+                    content=f"Author: {author}",
+                    file=discord.File(
+                        buffer,
+                        filename=filename
+                    ),
+                    allowed_mentions=discord.AllowedMentions.none()
+                )
+
+                return
+
+            await error("No image could be downloaded within the upload limit.")
 
         else:
+
+            post, url = valid[0]
 
             embed = discord.Embed(
                 color=0xB69CFF
@@ -500,6 +537,9 @@ async def cleanimage(
 
 @bot.tree.error
 async def command_error(interaction, error):
+
+    if interaction.type == discord.InteractionType.autocomplete:
+        return
 
     if isinstance(error, app_commands.CommandOnCooldown):
         message = f"Wait {error.retry_after:.1f} seconds."
