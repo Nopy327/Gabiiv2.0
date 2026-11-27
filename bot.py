@@ -133,13 +133,18 @@ async def search_image(interaction, query, clean=False):
             API_URL,
             params=params,
             auth=auth,
-            allow_redirects=False
+            allow_redirects=True,
+            max_redirects=5
         ) as response:
 
+            print(
+                f"Danbooru status: {response.status} "
+                f"| Host: {response.url.host} "
+                f"| Redirects: {len(response.history)}"
+            )
+
             if response.status == 403:
-                await error(
-                    "Danbooru denied access. Check API permissions or hosting restrictions."
-                )
+                await error("Danbooru denied access.")
                 return
 
             if response.status == 401:
@@ -154,7 +159,17 @@ async def search_image(interaction, query, clean=False):
                 await error(f"Danbooru error: {response.status}")
                 return
 
+            if "json" not in response.content_type:
+                await error(
+                    "Danbooru returned a webpage instead of API data."
+                )
+                return
+
             posts = await response.json()
+
+        if not isinstance(posts, list):
+            await error("Invalid Danbooru response.")
+            return
 
         valid = []
 
@@ -213,6 +228,10 @@ async def search_image(interaction, query, clean=False):
                     await error("Image download failed.")
                     return
 
+                if not response.content_type.startswith("image/"):
+                    await error("Invalid image response.")
+                    return
+
                 buffer = io.BytesIO()
 
                 async for chunk in response.content.iter_chunked(65536):
@@ -249,6 +268,9 @@ async def search_image(interaction, query, clean=False):
             await interaction.followup.send(
                 embed=embed
             )
+
+    except aiohttp.TooManyRedirects:
+        await error("Danbooru redirected too many times.")
 
     except (aiohttp.ClientError, asyncio.TimeoutError):
         await error("Could not connect to Danbooru.")
