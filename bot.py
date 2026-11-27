@@ -1,6 +1,7 @@
 import os
 import re
 import io
+import time
 import asyncio
 import random
 
@@ -15,19 +16,23 @@ DANBOORU_USERNAME = os.environ["DANBOORU_USERNAME"]
 DANBOORU_API_KEY = os.environ["DANBOORU_API_KEY"]
 DANBOORU_USER_ID = os.environ["DANBOORU_USER_ID"]
 
+AUTOCOMPLETE_KEY = os.environ["DANBOORU_AUTOCOMPLETE_KEY"]
+
 API_URL = "https://danbooru.donmai.us/posts.json"
+AUTOCOMPLETE_URL = "https://danbooru.donmai.us/autocomplete.json"
+
+autocomplete_cache = {}
 
 HELP_TEXT = """
 options:
 
-1. rating:general / rating:sensitive / rating:questionable
-2. two words like touhou solo
-
+1. one or two words like touhou solo
+2. use autocomplete to find matching tags
 
 
 example:
 
-/image rating:general touhou chibi
+/image touhou chibi
 
 i will display a random image from that search
 
@@ -75,6 +80,151 @@ bot = GabiiBot()
 guild = discord.Object(id=GUILD_ID)
 
 
+def valid_tag(tag):
+    return (
+        bool(re.fullmatch(r"[a-z0-9_()-]+", tag))
+        and not tag.startswith("-")
+    )
+
+
+def get_author(post):
+
+    artists = post.get("tag_string_artist", "").split()
+
+    artists = [
+        artist.replace("_", " ")
+        for artist in artists
+        if artist not in {
+            "artist_request",
+            "unknown_artist",
+            "anonymous_artist"
+        }
+    ]
+
+    if not artists:
+        return "Unknown"
+
+    return discord.utils.escape_markdown(
+        ", ".join(artists)
+    )[:1800]
+
+
+async def tag_autocomplete(
+    interaction: discord.Interaction,
+    current: str
+):
+
+    current = current.lower()
+
+    parts = current.split()
+
+    if current.endswith(" "):
+        parts.append("")
+
+    if not parts or len(parts) > 2:
+        return []
+
+    prefix = parts[:-1]
+    term = parts[-1]
+
+    if len(term) < 2 or not valid_tag(term):
+        return []
+
+    if any(not valid_tag(tag) for tag in prefix):
+        return []
+
+    now = time.monotonic()
+    cached = autocomplete_cache.get(term)
+
+    if cached and now - cached[0] < 300:
+        results = cached[1]
+
+    else:
+        try:
+            async with bot.session.get(
+                AUTOCOMPLETE_URL,
+                params={
+                    "search[query]": term,
+                    "search[type]": "tag_query",
+                    "limit": 25,
+                    "version": 1
+                },
+                auth=aiohttp.BasicAuth(
+                    DANBOORU_USERNAME,
+                    AUTOCOMPLETE_KEY
+                ),
+                timeout=aiohttp.ClientTimeout(total=2),
+                allow_redirects=False
+            ) as response:
+
+                if response.status != 200:
+                    print(
+                        f"Autocomplete error: {response.status}"
+                    )
+                    return []
+
+                results = await response.json()
+
+                if not isinstance(results, list):
+                    return []
+
+                if len(autocomplete_cache) >= 1000:
+                    autocomplete_cache.clear()
+
+                autocomplete_cache[term] = (
+                    time.monotonic(),
+                    results
+                )
+
+        except (
+            aiohttp.ClientError,
+            asyncio.TimeoutError,
+            ValueError
+        ):
+            return []
+
+    choices = []
+    seen = set()
+
+    for item in results:
+
+        if not isinstance(item, dict):
+            continue
+
+        tag = (
+            item.get("value")
+            or item.get("name")
+        )
+
+        if not isinstance(tag, str):
+            continue
+
+        if not valid_tag(tag):
+            continue
+
+        if tag in prefix:
+            continue
+
+        value = " ".join(prefix + [tag])
+
+        if len(value) > 100 or value in seen:
+            continue
+
+        seen.add(value)
+
+        choices.append(
+            app_commands.Choice(
+                name=value,
+                value=value
+            )
+        )
+
+        if len(choices) >= 25:
+            break
+
+    return choices
+
+
 @bot.tree.command(
     name="help",
     description="Display image search instructions.",
@@ -104,22 +254,11 @@ async def search_image(interaction, query, clean=False):
                 ephemeral=True
             )
 
-    if tags and tags[0] == "rating:general":
-        tags.pop(0)
-
-    if any(tag.startswith("rating:") for tag in tags):
-        await error("Only rating:general is supported.")
-        return
-
     if not 1 <= len(tags) <= 2:
         await error("Provide one or two tags. Use /help.")
         return
 
-    if not all(
-        re.fullmatch(r"[a-z0-9_()-]+", tag)
-        and not tag.startswith("-")
-        for tag in tags
-    ):
+    if not all(valid_tag(tag) for tag in tags):
         await error("Invalid search tags.")
         return
 
@@ -137,20 +276,12 @@ async def search_image(interaction, query, clean=False):
     )
 
     try:
-
         async with bot.session.get(
             API_URL,
             params=params,
             auth=auth,
-            allow_redirects=True,
-            max_redirects=5
+            allow_redirects=False
         ) as response:
-
-            print(
-                f"Danbooru status: {response.status} "
-                f"| Host: {response.url.host} "
-                f"| Redirects: {len(response.history)}"
-            )
 
             if response.status == 403:
                 await error("Danbooru denied access.")
@@ -168,17 +299,7 @@ async def search_image(interaction, query, clean=False):
                 await error(f"Danbooru error: {response.status}")
                 return
 
-            if "json" not in response.content_type:
-                await error(
-                    "Danbooru returned a webpage instead of API data."
-                )
-                return
-
             posts = await response.json()
-
-        if not isinstance(posts, list):
-            await error("Invalid Danbooru response.")
-            return
 
         valid = []
 
@@ -205,14 +326,12 @@ async def search_image(interaction, query, clean=False):
                 continue
 
             if clean:
-
                 url = post.get("file_url")
 
                 if (post.get("file_size") or 0) > max_size:
                     continue
 
             else:
-
                 url = (
                     post.get("large_file_url")
                     or post.get("file_url")
@@ -237,10 +356,6 @@ async def search_image(interaction, query, clean=False):
                     await error("Image download failed.")
                     return
 
-                if not response.content_type.startswith("image/"):
-                    await error("Invalid image response.")
-                    return
-
                 buffer = io.BytesIO()
 
                 async for chunk in response.content.iter_chunked(65536):
@@ -254,57 +369,32 @@ async def search_image(interaction, query, clean=False):
             buffer.seek(0)
 
             filename = f"{post['id']}.{post['file_ext']}"
+            author = get_author(post)
 
             await interaction.followup.send(
+                content=f"Author: {author}",
                 file=discord.File(
                     buffer,
                     filename=filename
-                )
+                ),
+                allowed_mentions=discord.AllowedMentions.none()
             )
 
         else:
-
-            artists = post.get("tag_string_artist", "").split()
-
-            artist = ", ".join(
-                name.replace("_", " ")
-                for name in artists
-            ) or "Unknown artist"
-
-            artist = discord.utils.escape_markdown(artist)
-
-            score = post.get("score", 0)
-
-            rating = "General"
-
-            post_url = (
-                f"https://danbooru.donmai.us/posts/{post['id']}"
-            )
 
             embed = discord.Embed(
                 color=0xB69CFF
             )
 
-            embed.add_field(
-                name=artist[:256],
-                value=f"Score: {score} · {rating}",
-                inline=True
-            )
-
-            embed.add_field(
-                name="Website",
-                value=f"[Danbooru]({post_url})",
-                inline=True
-            )
-
             embed.set_image(url=url)
+
+            embed.set_footer(
+                text=" · ".join(tags)
+            )
 
             await interaction.followup.send(
                 embed=embed
             )
-
-    except aiohttp.TooManyRedirects:
-        await error("Danbooru redirected too many times.")
 
     except (aiohttp.ClientError, asyncio.TimeoutError):
         await error("Could not connect to Danbooru.")
@@ -319,7 +409,10 @@ async def search_image(interaction, query, clean=False):
     guild=guild
 )
 @app_commands.describe(
-    query="Example: rating:general touhou solo"
+    query="Search Danbooru tags"
+)
+@app_commands.autocomplete(
+    query=tag_autocomplete
 )
 @app_commands.checks.cooldown(
     1, 5.0,
@@ -329,6 +422,7 @@ async def image(
     interaction: discord.Interaction,
     query: str
 ):
+
     await search_image(
         interaction,
         query,
@@ -338,11 +432,14 @@ async def image(
 
 @bot.tree.command(
     name="cleanimage",
-    description="Send the original image without decoration.",
+    description="Send the original image with artist credit.",
     guild=guild
 )
 @app_commands.describe(
-    query="Example: rating:general touhou solo"
+    query="Search Danbooru tags"
+)
+@app_commands.autocomplete(
+    query=tag_autocomplete
 )
 @app_commands.checks.cooldown(
     1, 5.0,
@@ -352,6 +449,7 @@ async def cleanimage(
     interaction: discord.Interaction,
     query: str
 ):
+
     await search_image(
         interaction,
         query,
