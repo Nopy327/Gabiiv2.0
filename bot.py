@@ -27,13 +27,14 @@ last_request = 0.0
 HELP_TEXT = """
 options:
 
-1. one or two words like touhou solo
-2. use autocomplete to find matching tags
+1. tag1: required
+2. tag2: optional
+3. use autocomplete to find matching tags
 
 
 example:
 
-/image touhou chibi
+/image tag1:touhou tag2:chibi
 
 i will display a random image from that search
 
@@ -190,30 +191,19 @@ async def tag_autocomplete(
     current: str
 ):
 
-    current = current.lower()
-    parts = current.split()
-
-    if current.endswith(" "):
-        parts.append("")
-
-    if not parts or len(parts) > 2:
-        return []
-
-    prefix = parts[:-1]
-    term = parts[-1]
+    term = current.lower().strip()
 
     if len(term) < 2 or not valid_tag(term):
-        return []
-
-    if any(not valid_tag(tag) for tag in prefix):
         return []
 
     cached = autocomplete_cache.get(term)
 
     if cached and time.monotonic() - cached[0] < 300:
+
         results = cached[1]
 
     else:
+
         try:
             results = await asyncio.wait_for(
                 fetch_suggestions(term),
@@ -251,20 +241,18 @@ async def tag_autocomplete(
         if not isinstance(tag, str):
             continue
 
-        if not valid_tag(tag) or tag in prefix:
+        if not valid_tag(tag):
             continue
 
-        value = " ".join(prefix + [tag])
-
-        if len(value) > 100 or value in seen:
+        if len(tag) > 100 or tag in seen:
             continue
 
-        seen.add(value)
+        seen.add(tag)
 
         choices.append(
             app_commands.Choice(
-                name=value,
-                value=value
+                name=tag,
+                value=tag
             )
         )
 
@@ -287,9 +275,19 @@ async def help_command(interaction: discord.Interaction):
     )
 
 
-async def search_image(interaction, query, clean=False):
+async def search_image(
+    interaction,
+    tag1,
+    tag2=None,
+    clean=False
+):
 
-    tags = query.lower().strip().split()
+    tags = [tag1.lower().strip()]
+
+    if tag2:
+        tags.append(tag2.lower().strip())
+
+    tags = list(dict.fromkeys(tags))
 
     async def error(message):
 
@@ -303,10 +301,6 @@ async def search_image(interaction, query, clean=False):
                 message,
                 ephemeral=True
             )
-
-    if not 1 <= len(tags) <= 2:
-        await error("Provide one or two tags. Use /help.")
-        return
 
     if not all(valid_tag(tag) for tag in tags):
         await error("Invalid search tags.")
@@ -415,43 +409,53 @@ async def search_image(interaction, query, clean=False):
 
             for post, url in valid:
 
-                async with bot.session.get(url) as response:
+                try:
 
-                    if response.status != 200:
-                        continue
+                    with io.BytesIO() as buffer:
 
-                    buffer = io.BytesIO()
-                    oversized = False
+                        async with bot.session.get(url) as response:
 
-                    async for chunk in response.content.iter_chunked(65536):
+                            if response.status != 200:
+                                continue
 
-                        buffer.write(chunk)
+                            oversized = False
 
-                        if buffer.tell() > max_size:
-                            oversized = True
-                            break
+                            async for chunk in response.content.iter_chunked(65536):
 
-                    if oversized or buffer.tell() == 0:
-                        buffer.close()
-                        continue
+                                buffer.write(chunk)
 
-                buffer.seek(0)
+                                if buffer.tell() > max_size:
+                                    oversized = True
+                                    break
 
-                filename = f"{post['id']}.{post['file_ext']}"
-                author = get_author(post)
+                            if oversized or buffer.tell() == 0:
+                                continue
 
-                await interaction.followup.send(
-                    content=f"Author: {author}",
-                    file=discord.File(
-                        buffer,
-                        filename=filename
-                    ),
-                    allowed_mentions=discord.AllowedMentions.none()
-                )
+                        buffer.seek(0)
 
-                return
+                        filename = f"{post['id']}.{post['file_ext']}"
+                        author = get_author(post)
 
-            await error("No image could be downloaded within the upload limit.")
+                        await interaction.followup.send(
+                            content=f"Author: {author}",
+                            file=discord.File(
+                                buffer,
+                                filename=filename
+                            ),
+                            allowed_mentions=discord.AllowedMentions.none()
+                        )
+
+                        return
+
+                except (
+                    aiohttp.ClientError,
+                    asyncio.TimeoutError
+                ):
+                    continue
+
+            await error(
+                "No image could be downloaded within the upload limit."
+            )
 
         else:
 
@@ -487,10 +491,12 @@ async def search_image(interaction, query, clean=False):
     guild=guild
 )
 @app_commands.describe(
-    query="Search Danbooru tags"
+    tag1="First search tag",
+    tag2="Second search tag (optional)"
 )
 @app_commands.autocomplete(
-    query=tag_autocomplete
+    tag1=tag_autocomplete,
+    tag2=tag_autocomplete
 )
 @app_commands.checks.cooldown(
     1, 5.0,
@@ -498,12 +504,14 @@ async def search_image(interaction, query, clean=False):
 )
 async def image(
     interaction: discord.Interaction,
-    query: str
+    tag1: str,
+    tag2: str | None = None
 ):
 
     await search_image(
         interaction,
-        query,
+        tag1,
+        tag2,
         clean=False
     )
 
@@ -514,10 +522,12 @@ async def image(
     guild=guild
 )
 @app_commands.describe(
-    query="Search Danbooru tags"
+    tag1="First search tag",
+    tag2="Second search tag (optional)"
 )
 @app_commands.autocomplete(
-    query=tag_autocomplete
+    tag1=tag_autocomplete,
+    tag2=tag_autocomplete
 )
 @app_commands.checks.cooldown(
     1, 5.0,
@@ -525,12 +535,14 @@ async def image(
 )
 async def cleanimage(
     interaction: discord.Interaction,
-    query: str
+    tag1: str,
+    tag2: str | None = None
 ):
 
     await search_image(
         interaction,
-        query,
+        tag1,
+        tag2,
         clean=True
     )
 
@@ -540,6 +552,12 @@ async def command_error(interaction, error):
 
     if interaction.type == discord.InteractionType.autocomplete:
         return
+
+    original = getattr(error, "original", error)
+
+    if isinstance(original, discord.HTTPException):
+        if original.code in {40060, 10062}:
+            return
 
     if isinstance(error, app_commands.CommandOnCooldown):
         message = f"Wait {error.retry_after:.1f} seconds."
