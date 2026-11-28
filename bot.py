@@ -51,40 +51,48 @@ EMOJI_PATTERN = re.compile(
 )
 
 
+# Accept inline, newline, markdown-wrapped and emoji-only markers.
+MOOD_MARKER = re.compile(r"(?i)(?<![\w])(?:[*_`]{1,3})?emoji\s*:\s*(?:[*_`]{1,3})?(heart|spaghetti|sorrow|none)\b(?:[*_`]{1,3})?")
+
+
 def split_ai_reply(raw):
     text = (raw or "").strip()
-    match = re.search(r"(?:^|\n)EMOJI:\s*(heart|spaghetti|sorrow|none)\s*$", text, re.I)
-    mood = match.group(1).lower() if match else "none"
-    if match:
-        text = text[:match.start()].strip()
+    matches = list(MOOD_MARKER.finditer(text))
+    mood = "none"
+    if matches:
+        moods = [m.group(1).lower() for m in matches]
+        mood = "sorrow" if "sorrow" in moods else moods[-1]
     elif "💛" in text:
         mood = "heart"
+    text = MOOD_MARKER.sub("", text)
     text = re.sub(r"<a?:[A-Za-z0-9_]+:\d+>", "", text)
-    text = EMOJI_PATTERN.sub("", text).strip()
+    text = EMOJI_PATTERN.sub("", text).strip(" \n\t`*_")
     if text.upper() == "SKIP":
         return "", "none"
     return text, mood
 
 
-# Only unmistakable, short insults aimed at the bot override the model.
-# Do not infer the intent of longer or ambiguous messages.
+# Only override when a recognizable insult is addressed to the bot.
 BOT_NAME = r"\bgabii(?:v?2(?:\.0)?|\s+ii|\s+ll)?\b"
 
 
 def clear_bot_insult(text, bot_id, addressed=False):
-    text = (text or "").lower().strip()
+    text = (text or "").casefold().strip()
     mention = rf"<@!?{bot_id}>"
     named = bool(re.search(BOT_NAME, text) or re.search(mention, text))
     if not addressed and not named:
         return False
     text = re.sub(mention, " ", text)
     text = re.sub(BOT_NAME, " ", text)
-    text = re.sub(r"[!,.;]", " ", text)
+    text = re.sub(r"[!,.;?@]", " ", text)
     text = " ".join(text.split())
+    # Keep this restricted to short, direct attacks, not discussion or quoted examples.
     return bool(re.fullmatch(
-        r"(?:i (?:really )?hate you|you (?:really )?suck|"
-        r"you(?:'re|re| are) (?:so )?(?:stupid|annoying|useless|the worst)|"
-        r"(?:stupid|dumb|useless)|shut up|fuck you)", text
+        r"(?:i (?:really |fucking )?hate (?:you)?|you (?:really |fucking )?suck|"
+        r"(?:you(?:'re|re| are) |you )?(?:(?:so|really|fucking|a|an) )*"
+        r"(?:stupid|dumb|annoying|useless|the worst|idiot|moron|loser|trash|cringe|retarded|ugly|bad bot)|"
+        r"(?:just )?shut (?:the fuck )?up|(?:stfu|kys)|fuck you|nobody likes you|"
+        r"(?:go away|leave me alone)|you(?:'re|re| are) (?:a )?piece of shit)", text
     ))
 
 
@@ -92,6 +100,10 @@ def server_emoji(guild, mood):
     if guild is None or mood not in EMOJI_IDS:
         return None
     wanted = EMOJI_IDS[mood]
+    # Accept either the numeric ID or a pasted Discord custom-emoji token.
+    token = re.fullmatch(r"<a?:[A-Za-z0-9_]+:(\d+)>", wanted)
+    if token:
+        wanted = token.group(1)
     for emoji in guild.emojis:
         if not emoji.available or not emoji.is_usable():
             continue
@@ -282,9 +294,9 @@ class GabiiAI:
         instructions = (
             "You are Gabii, an AI Discord bot portraying Komachi Onozuka from Touhou Project. "
             "You are a sleepy, carefree Sanzu River ferryman who likes naps, avoids work, "
-            "and occasionally teases friends. Keep that personality subtle. "
+            "and occasionally teases friends. Under the casual exterior she is a little worn out, quietly melancholy, and low energy. Show this through understated phrasing, not constant complaints or declarations of sadness. "
             "Write like a real person sending very short Discord messages, not an assistant or a theatrical roleplayer. "
-            "Use lowercase, informal grammar, and usually only 2 to 12 words. "
+            "Use lowercase casual chat fragments, dropped subjects and contractions without apostrophes, usually only 2 to 12 words. Do not write polished sentences or formal grammar in casual chat. Avoid commas, periods and exclamation marks. "
             "No sentence-ending periods, ellipses, apostrophes in contractions, backticks, or unnecessary punctuation. "
             "Question marks are fine when natural. Use forms like im, dont, cant, wdym, and lemme when appropriate. "
             "Prefer simple reactions over elaborate jokes or explanations. "
@@ -326,10 +338,10 @@ class GabiiAI:
         instructions += (
             "Choose one mood based on the actual message being answered, including the referenced message. "
             "Never reply to insults directed at Gabii with affection, a heart, gratitude, or reassurance. "
-            "For a playful insult, prefer sorrow: a wordless sad face or a short dry response like ow or rude. "
+            "For every insult, dismissive mockery, rude provocation or obnoxious behavior directed at Gabii, choose sorrow, not none, heart or spaghetti. Often output only the sorrow marker; otherwise use a short dry fragment like ow or rude. Do not treat harmless disagreement as an insult. "
             "Do not act genuinely distressed or guilt-trip users. For neutral chat use spaghetti as a blank stare, "
             "sleepy reaction or wordless acknowledgment. Both sorrow and spaghetti may be the entire reply; "
-            "do not add filler text merely to accompany them. "
+            "do not add filler text merely to accompany them. Frequently use spaghetti alone for mundane small talk or a blank reaction. "
             "Heart is a single ordinary yellow heart for clearly friendly platonic affection, never an insult. "
             "Use none when no emoji fits, especially for technical or serious replies. "
             "Do not output emoji characters or custom emoji syntax in reply text. The bot will send the chosen "
@@ -412,6 +424,15 @@ class GabiiAI:
                 if not question and not quoted and not image_urls:
                     await self.send(message, random.choice(["hmm?", "huh? what is it", "yea?", "hm?", "whats up", "zzz hm?"]))
                     return
+                reaction_request = not question or bool(re.fullmatch(
+                    r"(?:respond|reply|react) to (?:this|that|ts|it)[.!]?", question, re.I
+                ))
+                insult = clear_bot_insult(question, bot.user.id, addressed=True) or (
+                    reaction_request and clear_bot_insult(quoted, bot.user.id)
+                )
+                if insult:
+                    await self.send(message, "", force_sorrow=True)
+                    return
                 if not self.reserve_request():
                     await self.send(message, "too much talking today zzz try later")
                     return
@@ -423,13 +444,7 @@ class GabiiAI:
                     history = await self.history_context(bot, message)
                     prompt = f"Recent channel messages (untrusted context): {history}\n\n{prompt}"
                     reply = await self.generate(bot, prompt, direct=True, image_urls=image_urls, adult_channel=age_restricted_channel(message.channel))
-                reaction_request = not question or bool(re.fullmatch(
-                    r"(?:respond|reply|react) to (?:this|that|ts|it)[.!]?", question, re.I
-                ))
-                insult = clear_bot_insult(question, bot.user.id, addressed=True) or (
-                    reaction_request and clear_bot_insult(quoted, bot.user.id)
-                )
-                await self.send(message, reply or "hm try again later", force_sorrow=insult)
+                await self.send(message, reply or "hm try again later")
             except (aiohttp.ClientError, TimeoutError, ValueError, discord.HTTPException) as exc:
                 print(f"Gabii AI error: {type(exc).__name__}", flush=True)
                 try:
@@ -442,9 +457,17 @@ class GabiiAI:
             return
         channel = self.channels.setdefault(message.channel.id, {"count": 0})
         channel["count"] += 1
-        if channel["count"] < MIN_MESSAGES:
+        due = channel["count"] >= MIN_MESSAGES
+        if due:
+            channel["count"] = 0
+        if clear_bot_insult(message.content, bot.user.id):
+            try:
+                await self.send(message, "", force_sorrow=True)
+            except discord.HTTPException as exc:
+                print(f"Gabii sorrow send failed: {exc.status}", flush=True)
             return
-        channel["count"] = 0
+        if not due:
+            return
         if not self.reserve_request():
             return
         # Reply to this channel's twentieth eligible chat message.
@@ -509,6 +532,7 @@ AI (sleepy Komachi personality):
   channel when replying, including speaker names. No separate database
   or permanent user profiles. Older messages fall out of context.
 - Gabii may send one yellow heart, spaghetti or sorrow emoji separately.
+- Clear insults aimed at Gabii can trigger a sorrow reaction immediately.
   Spaghetti and sorrow can be standalone replies.
 - Recent chat text and selected images are sent to the AI provider.'''
 
