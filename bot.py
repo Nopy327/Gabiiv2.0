@@ -584,6 +584,39 @@ def allowed_media_url(url, source):
         return False
 
 
+def basic_auth_headers(username, key):
+    if ':' in username:
+        raise ValueError('Invalid Basic authentication username')
+    # RFC 7617; compatible with older and newer aiohttp releases.
+    encoded = base64.b64encode(f'{username}:{key}'.encode('latin-1')).decode('ascii')
+    return {'Authorization': f'Basic {encoded}'}
+
+
+def classify_json_response(value):
+    # Never print or relay arbitrary upstream response strings.
+    if isinstance(value, list):
+        return value, None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return [], None
+        if stripped.startswith('['):
+            try:
+                decoded = json.loads(stripped)
+            except (ValueError, RecursionError):
+                return None, 'invalid'
+            if isinstance(decoded, list):
+                return decoded, None
+        diagnostic = stripped.casefold()
+        if any(x in diagnostic for x in ('api key', 'api_key', 'apikey', 'authentication', 'unauthorized', 'invalid credentials', 'user_id', 'user id')):
+            return None, 'credentials'
+        if any(x in diagnostic for x in ('rate limit', 'too many requests')):
+            return None, 'rate_limit'
+        if diagnostic.rstrip('.!') in {'no posts found', 'no results found', 'no results', 'no posts'}:
+            return [], None
+    return None, 'invalid'
+
+
 async def bounded_json(response, maximum=2 * 1024 * 1024, *, empty_list=False):
     mime = response.content_type.lower()
     if response.content_length is not None and response.content_length > maximum:
@@ -757,8 +790,8 @@ async def fetch_suggestions(term):
     async with bot.session.get(
         AUTOCOMPLETE_URL,
         params={'search[query]': term, 'search[type]': 'tag_query', 'limit': 25, 'version': 1},
-        auth=aiohttp.BasicAuth(DANBOORU_USERNAME, AUTOCOMPLETE_KEY),
-        timeout=aiohttp.ClientTimeout(total=2), allow_redirects=False,
+        headers=basic_auth_headers(DANBOORU_USERNAME, AUTOCOMPLETE_KEY),
+        timeout=aiohttp.ClientTimeout(total=0.9), allow_redirects=False,
     ) as response:
         if 300 <= response.status < 400:
             log_redirect(response)
@@ -783,7 +816,7 @@ async def tag_autocomplete(interaction: discord.Interaction, current: str):
             if autocomplete_slots.locked():
                 return []
             async with autocomplete_slots:
-                results = await asyncio.wait_for(fetch_suggestions(term), timeout=2.3)
+                results = await asyncio.wait_for(fetch_suggestions(term), timeout=1.1)
             if results is None:
                 return []
             if len(autocomplete_cache) >= 1000:
@@ -881,7 +914,7 @@ async def _search_image(
         await error('Video attachments are supported for general-rated media only.')
         return
     await interaction.response.defer(thinking=True)
-    auth = aiohttp.BasicAuth(DANBOORU_USERNAME, DANBOORU_API_KEY)
+    auth_headers = basic_auth_headers(DANBOORU_USERNAME, DANBOORU_API_KEY)
     seen_ids = set()
     attempts = 3
     try:
@@ -899,13 +932,13 @@ async def _search_image(
                     'user_id': RULE34_USER_ID, 'api_key': RULE34_API_KEY,
                 }
                 api_url = RULE34_API_URL
-                request_auth = None
+                request_headers = {}
             else:
                 params = {'tags': ' '.join([f"rating:{search_rating}", *tags, 'random:5']), 'limit': 5}
                 api_url = API_URL
-                request_auth = auth
+                request_headers = auth_headers
             await rate_limit()
-            async with bot.session.get(api_url, params=params, auth=request_auth, allow_redirects=False) as response:
+            async with bot.session.get(api_url, params=params, headers=request_headers, allow_redirects=False) as response:
                 if 300 <= response.status < 400:
                     log_redirect(response, source.capitalize())
                     await error(f'{source.capitalize()} redirected the request.')
@@ -917,13 +950,19 @@ async def _search_image(
                     await error(errors.get(response.status, f'{source.capitalize()} error: {response.status}'))
                     return
                 posts = await bounded_json(response, empty_list=(source == 'rule34'))
-            if source == 'rule34' and isinstance(posts, list):
-                posts = [normalized for post in posts if (normalized := normalize_rule34_post(post))]
-            if not isinstance(posts, list):
-                # Do not log raw response bodies, URLs, or credential values.
-                print(f'{source.capitalize()} returned unexpected JSON type: {type(posts).__name__}', flush=True)
-                await error(f'{source.capitalize()} returned an unexpected API response. Check the server logs.')
+            response_type = type(posts).__name__
+            posts, problem = classify_json_response(posts)
+            if problem:
+                print(f'{source.capitalize()} API response: {response_type}; {problem}', flush=True)
+                explanation = {
+                    'credentials': 'reported an authentication problem. Check credentials in Railway.',
+                    'rate_limit': 'reported a rate limit. Try again later.',
+                    'invalid': 'returned an unsupported response format.',
+                }[problem]
+                await error(f'{source.capitalize()} {explanation}')
                 return
+            if source == 'rule34':
+                posts = [normalized for post in posts if (normalized := normalize_rule34_post(post))]
             valid = []
             max_size = min(getattr(interaction.guild, 'filesize_limit', 10 * 1024 * 1024), 10 * 1024 * 1024)
             for post in posts:
