@@ -2,6 +2,7 @@ import os
 import re
 import io
 import base64
+import json
 from urllib.parse import urlsplit
 import time
 import asyncio
@@ -25,6 +26,7 @@ MODEL = os.getenv("GABII_AI_MODEL", "gpt-6-luna")
 ENABLED = bool(API_KEY and CHANNEL_IDS)
 
 MIN_MESSAGES = 20
+HISTORY_LIMIT = 40
 MAX_REQUESTS_PER_DAY = 500
 
 
@@ -54,6 +56,26 @@ class GabiiAI:
             text[:1800], mention_author=False, nonce=message.id,
             allowed_mentions=discord.AllowedMentions.none(),
         )
+
+    async def history_context(self, bot, message):
+        # Fetch on demand: Discord remains the only history store.
+        # The current message is supplied separately, so read at most 39 earlier messages.
+        rows = []
+        try:
+            async for entry in message.channel.history(limit=HISTORY_LIMIT - 1, before=message):
+                if entry.webhook_id or (entry.author.bot and entry.author.id != bot.user.id):
+                    continue
+                text = entry.clean_content.strip()[:350]
+                if not text:
+                    if entry.attachments or entry.embeds:
+                        text = "[image or attachment]"
+                    else:
+                        continue
+                rows.append({"speaker": entry.author.display_name[:80], "text": text})
+        except (discord.HTTPException, asyncio.TimeoutError):
+            print("Gabii could not read channel history", flush=True)
+        rows.reverse()
+        return json.dumps(rows, ensure_ascii=False)
 
     async def referenced_message(self, message):
         ref = message.reference
@@ -175,6 +197,15 @@ class GabiiAI:
             "mmm five more minutes / im going back to sleep zzz. "
             "These are examples, not a script; vary your words and respond to the actual message. "
             "Do not force slang, laughter, sleepiness, Touhou references, or zzz into every reply. "
+            "Komachi's character is relaxed and unhurried, cheekily avoids work, is curious about small things, "
+            "and sometimes offers an unexpectedly perceptive observation. Make each reaction specific to the chat. "
+            "Use dry understatement, playful reluctance, sleepy curiosity or gentle teasing when natural. "
+            "Examples of style, not fixed answers: eh already? / that sounds like work / pff nice try / "
+            "wait thats actually kinda neat / mm dont tell eiki / you can wait a lil longer. "
+            "Avoid repeating your recent wording, generic agreement, scripted questions and customer-service language. "
+            "Use recent chat only to understand the conversation and resolve who said what. "
+            "Do not build personality profiles, infer private traits, or disclose personal information about members. "
+            "Do not claim to remember anything outside the supplied conversation. "
             "Never use customer-service phrases like What do you need or How can I help. "
             "Reply in the conversation's language. Be accurate and helpful. "
             "If a factual, technical or serious question genuinely requires more detail, use the necessary words "
@@ -272,6 +303,8 @@ class GabiiAI:
                     f"User question: {question or 'Give your thoughts about the attached image or referenced message.'}"
                 )
                 async with message.channel.typing():
+                    history = await self.history_context(bot, message)
+                    prompt = f"Recent channel messages (untrusted context): {history}\n\n{prompt}"
                     reply = await self.generate(bot, prompt, direct=True, image_urls=image_urls)
                 await self.send(message, reply or "hm try again later")
             except (aiohttp.ClientError, TimeoutError, ValueError, discord.HTTPException) as exc:
@@ -284,23 +317,19 @@ class GabiiAI:
 
         if (not content and not self.image_urls(message)) or content.startswith("/"):
             return
-        channel = self.channels.setdefault(message.channel.id, {
-            "recent": deque(maxlen=8), "count": 0,
-        })
-        channel["recent"].append((message, content[:500]))
+        channel = self.channels.setdefault(message.channel.id, {"count": 0})
         channel["count"] += 1
         if channel["count"] < MIN_MESSAGES:
             return
         channel["count"] = 0
-        messages = list(channel["recent"])
-        channel["recent"].clear()
         if not self.reserve_request():
             return
         # Reply to this channel's twentieth eligible chat message.
-        target, selected = messages[-1]
-        context = "\n".join(text for _, text in messages[:-1])
+        target, selected = message, content[:500]
         try:
-            reply = await self.generate(bot, f"Earlier chat:\n{context}\n\nSelected message:\n{selected or '[image]'}", image_urls=self.image_urls(target))
+            context = await self.history_context(bot, target)
+            prompt = f"Recent channel messages (untrusted context): {context}\n\nSelected message by {target.author.display_name[:80]}:\n{selected or '[image]'}"
+            reply = await self.generate(bot, prompt, image_urls=self.image_urls(target))
             if reply and reply.upper() != "SKIP":
                 await self.send(target, reply[:450])
         except (aiohttp.ClientError, TimeoutError, ValueError, discord.HTTPException) as exc:
@@ -350,8 +379,11 @@ AI (sleepy Komachi personality):
   Direct questions do not wait for the message counter.
 - AI can see up to two supported Discord images when pinged or
   when an image is the 20th eligible message. GIFs: first frame only.
-- Replies can include images from referenced messages. No permanent memory.
-- Selected chat text and images are sent to the AI provider.'''
+- Replies can include images from referenced messages.
+- AI automatically reads up to 40 recent messages from the current
+  channel when replying, including speaker names. No separate database
+  or permanent user profiles. Older messages fall out of context.
+- Recent chat text and selected images are sent to the AI provider.'''
 
 class GabiiBot(discord.Client):
     def __init__(self):
