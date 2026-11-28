@@ -428,16 +428,16 @@ last_request = 0.0
 
 HELP_TEXT = '''options:
 
-1. rating: required (available choices depend on command)
+1. rating: required only for /ratedimage and /cleanratedimage
 2. tag1: required
 3. tag2: optional
 4. /image and /cleanimage: general rating, all server channels
-5. /ratedimage and /ratedcleanimage: age-restricted channels only
+5. /ratedimage and /cleanratedimage: age-restricted channels only
 6. use autocomplete to find matching tags
 
 example:
 
-/image rating:general tag1:touhou tag2:chibi
+/image tag1:touhou tag2:chibi
 
 i will display a random image from that search
 
@@ -594,11 +594,12 @@ async def search_image(interaction, rating, tag1, tag2=None, clean=False, rated_
         await error('This command is only available in age-restricted channels.')
         return
     await interaction.response.defer(thinking=True)
-    queries = [{'tags': ' '.join([f"rating:{rating}", *tags, 'random:5']), 'limit': 5}]
     auth = aiohttp.BasicAuth(DANBOORU_USERNAME, DANBOORU_API_KEY)
+    seen_ids = set()
+    attempts = 3
     try:
-        posts = []
-        for params in queries:
+        for _ in range(attempts):
+            params = {'tags': ' '.join([f"rating:{rating}", *tags]), 'random': 'true', 'limit': 5}
             await rate_limit()
             async with bot.session.get(API_URL, params=params, auth=auth, allow_redirects=False) as response:
                 if 300 <= response.status < 400:
@@ -609,95 +610,97 @@ async def search_image(interaction, rating, tag1, tag2=None, clean=False, rated_
                     errors = {403: 'Danbooru denied access.', 401: 'Invalid Danbooru credentials.', 429: 'Rate limit reached. Try again later.'}
                     await error(errors.get(response.status, f'Danbooru error: {response.status}'))
                     return
-                batch = await response.json()
-            if not isinstance(batch, list):
+                posts = await response.json()
+            if not isinstance(posts, list):
                 await error('Unexpected Danbooru response.')
                 return
-            posts.extend(batch)
-        valid = []
-        max_size = min(getattr(interaction.guild, 'filesize_limit', 10 * 1024 * 1024), 10 * 1024 * 1024)
-        for post in posts:
-            if not isinstance(post, dict) or post.get('rating') != RATINGS[rating] or post.get('is_deleted') or post.get('is_banned'):
+            valid = []
+            max_size = min(getattr(interaction.guild, 'filesize_limit', 10 * 1024 * 1024), 10 * 1024 * 1024)
+            for post in posts:
+                if isinstance(post, dict) and post.get('id') in seen_ids:
+                    continue
+                if not isinstance(post, dict) or post.get('rating') != RATINGS[rating] or post.get('is_deleted') or post.get('is_banned'):
+                    continue
+                if post.get('file_ext') not in {'jpg', 'jpeg', 'png', 'gif', 'webp'}:
+                    continue
+                if clean:
+                    if (post.get('file_size') or 0) > max_size:
+                        continue
+                else:
+                    if (post.get('image_width') or 0) < 600 or (post.get('image_height') or 0) < 400:
+                        continue
+                url = post.get('file_url')
+                if isinstance(url, str) and url.startswith('https://'):
+                    valid.append((post, url))
+                    seen_ids.add(post.get('id'))
+            if not valid:
                 continue
-            if post.get('file_ext') not in {'jpg', 'jpeg', 'png', 'gif', 'webp'}:
-                continue
+            random.shuffle(valid)
             if clean:
-                if (post.get('file_size') or 0) > max_size:
-                    continue
+                for post, url in valid:
+                    try:
+                        with io.BytesIO() as buffer:
+                            async with bot.session.get(url) as response:
+                                if response.status != 200:
+                                    continue
+                                oversized = False
+                                async for chunk in response.content.iter_chunked(65536):
+                                    buffer.write(chunk)
+                                    if buffer.tell() > max_size:
+                                        oversized = True
+                                        break
+                                if oversized or buffer.tell() == 0:
+                                    continue
+                            buffer.seek(0)
+                            filename = f"{post['id']}.{post['file_ext']}"
+                            await interaction.followup.send(content=f'Author: {get_author(post)}', file=discord.File(buffer, filename=filename), allowed_mentions=discord.AllowedMentions.none())
+                            return
+                    except (aiohttp.ClientError, asyncio.TimeoutError):
+                        continue
+                continue
             else:
-                if (post.get('image_width') or 0) < 600 or (post.get('image_height') or 0) < 400:
-                    continue
-            url = post.get('file_url')
-            if isinstance(url, str) and url.startswith('https://'):
-                valid.append((post, url))
-        if not valid:
-            await error('No matching image found.' if clean else 'No matching medium or large image found. Try again.')
-            return
-        random.shuffle(valid)
-        if clean:
-            for post, url in valid:
-                try:
-                    with io.BytesIO() as buffer:
-                        async with bot.session.get(url) as response:
-                            if response.status != 200:
-                                continue
-                            oversized = False
-                            async for chunk in response.content.iter_chunked(65536):
-                                buffer.write(chunk)
-                                if buffer.tell() > max_size:
-                                    oversized = True
-                                    break
-                            if oversized or buffer.tell() == 0:
-                                continue
-                        buffer.seek(0)
-                        filename = f"{post['id']}.{post['file_ext']}"
-                        await interaction.followup.send(content=f'Author: {get_author(post)}', file=discord.File(buffer, filename=filename), allowed_mentions=discord.AllowedMentions.none())
-                        return
-                except (aiohttp.ClientError, asyncio.TimeoutError):
-                    continue
-            await error('No image could be downloaded within the upload limit.')
-        else:
-            for post, url in valid:
-                try:
-                    with io.BytesIO() as buffer:
-                        async with bot.session.get(url) as response:
-                            if response.status != 200:
-                                continue
-                            oversized = False
-                            async for chunk in response.content.iter_chunked(65536):
-                                if buffer.tell() + len(chunk) > max_size:
-                                    oversized = True
-                                    break
-                                buffer.write(chunk)
-                            if oversized or not buffer.tell():
-                                continue
-                        buffer.seek(0)
-                        with Image.open(buffer) as actual:
-                            width, height = actual.size
-                            extensions = {'JPEG': 'jpg', 'PNG': 'png', 'GIF': 'gif', 'WEBP': 'webp'}
-                            ext = extensions.get(actual.format)
-                            if not ext or width < 600 or height < 400 or width * height > 40_000_000:
-                                continue
-                            actual.verify()
-                        buffer.seek(0)
-                        filename = f"gabii-{post['id']}.{ext}"
-                        embed = discord.Embed(color=0xB69CFF)
-                        embed.set_image(url=f'attachment://{filename}')
-                        embed.add_field(
-                            name=get_author(post)[:256],
-                            value=f"Score: {post.get('score', 0)} · {rating.capitalize()}",
-                            inline=True
-                        )
-                        embed.add_field(
-                            name="Website",
-                            value=f"[Danbooru](https://danbooru.donmai.us/posts/{post['id']})",
-                            inline=True
-                        )
-                        await interaction.followup.send(embed=embed, file=discord.File(buffer, filename=filename))
-                        return
-                except (aiohttp.ClientError, asyncio.TimeoutError, UnidentifiedImageError, OSError, ValueError, SyntaxError, Image.DecompressionBombError):
-                    continue
-            await error('No medium or large image could be downloaded within the upload limit. Try again.')
+                for post, url in valid:
+                    try:
+                        with io.BytesIO() as buffer:
+                            async with bot.session.get(url) as response:
+                                if response.status != 200:
+                                    continue
+                                oversized = False
+                                async for chunk in response.content.iter_chunked(65536):
+                                    if buffer.tell() + len(chunk) > max_size:
+                                        oversized = True
+                                        break
+                                    buffer.write(chunk)
+                                if oversized or not buffer.tell():
+                                    continue
+                            buffer.seek(0)
+                            with Image.open(buffer) as actual:
+                                width, height = actual.size
+                                extensions = {'JPEG': 'jpg', 'PNG': 'png', 'GIF': 'gif', 'WEBP': 'webp'}
+                                ext = extensions.get(actual.format)
+                                if not ext or width < 600 or height < 400 or width * height > 40_000_000:
+                                    continue
+                                actual.verify()
+                            buffer.seek(0)
+                            filename = f"gabii-{post['id']}.{ext}"
+                            embed = discord.Embed(color=0xB69CFF)
+                            embed.set_image(url=f'attachment://{filename}')
+                            embed.add_field(
+                                name=get_author(post)[:256],
+                                value=f"Score: {post.get('score', 0)} · {rating.capitalize()}",
+                                inline=True
+                            )
+                            embed.add_field(
+                                name="Website",
+                                value=f"[Danbooru](https://danbooru.donmai.us/posts/{post['id']})",
+                                inline=True
+                            )
+                            await interaction.followup.send(embed=embed, file=discord.File(buffer, filename=filename))
+                            return
+                    except (aiohttp.ClientError, asyncio.TimeoutError, UnidentifiedImageError, OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+                        continue
+                continue
+        await error('No suitable image found after 3 searches.' if clean else 'No matching medium or large image found after 3 searches.')
     except (aiohttp.ClientError, asyncio.TimeoutError):
         await error('Could not connect to Danbooru.')
     except discord.HTTPException:
@@ -706,20 +709,18 @@ async def search_image(interaction, rating, tag1, tag2=None, clean=False, rated_
         await error('Invalid response from Danbooru.')
 
 @bot.tree.command(name='image', description='Retrieve a random Danbooru image.', guild=guild)
-@app_commands.describe(rating='Image rating', tag1='First search tag', tag2='Second search tag (optional)')
-@app_commands.choices(rating=[app_commands.Choice(name='General', value='general')])
+@app_commands.describe(tag1='First search tag', tag2='Second search tag (optional)')
 @app_commands.autocomplete(tag1=tag_autocomplete, tag2=tag_autocomplete)
 @app_commands.checks.cooldown(1, 5.0, key=lambda i: i.user.id)
-async def image(interaction: discord.Interaction, rating: app_commands.Choice[str], tag1: str, tag2: str | None = None):
-    await search_image(interaction, rating.value, tag1, tag2, clean=False)
+async def image(interaction: discord.Interaction, tag1: str, tag2: str | None = None):
+    await search_image(interaction, 'general', tag1, tag2, clean=False)
 
 @bot.tree.command(name='cleanimage', description='Send the original image with artist credit.', guild=guild)
-@app_commands.describe(rating='Image rating', tag1='First search tag', tag2='Second search tag (optional)')
-@app_commands.choices(rating=[app_commands.Choice(name='General', value='general')])
+@app_commands.describe(tag1='First search tag', tag2='Second search tag (optional)')
 @app_commands.autocomplete(tag1=tag_autocomplete, tag2=tag_autocomplete)
 @app_commands.checks.cooldown(1, 5.0, key=lambda i: i.user.id)
-async def cleanimage(interaction: discord.Interaction, rating: app_commands.Choice[str], tag1: str, tag2: str | None = None):
-    await search_image(interaction, rating.value, tag1, tag2, clean=True)
+async def cleanimage(interaction: discord.Interaction, tag1: str, tag2: str | None = None):
+    await search_image(interaction, 'general', tag1, tag2, clean=True)
 
 @bot.tree.command(name='ratedimage', description='Retrieve a random Danbooru image.', guild=guild, nsfw=True)
 @app_commands.describe(rating='Image rating', tag1='First search tag', tag2='Second search tag (optional)')
@@ -729,12 +730,12 @@ async def cleanimage(interaction: discord.Interaction, rating: app_commands.Choi
 async def ratedimage(interaction: discord.Interaction, rating: app_commands.Choice[str], tag1: str, tag2: str | None = None):
     await search_image(interaction, rating.value, tag1, tag2, clean=False, rated_command=True)
 
-@bot.tree.command(name='ratedcleanimage', description='Send the original image with artist credit.', guild=guild, nsfw=True)
+@bot.tree.command(name='cleanratedimage', description='Send the original image with artist credit.', guild=guild, nsfw=True)
 @app_commands.describe(rating='Image rating', tag1='First search tag', tag2='Second search tag (optional)')
 @app_commands.choices(rating=[app_commands.Choice(name=label.capitalize(), value=label) for label in RATINGS])
 @app_commands.autocomplete(tag1=tag_autocomplete, tag2=tag_autocomplete)
 @app_commands.checks.cooldown(1, 5.0, key=lambda i: i.user.id)
-async def ratedcleanimage(interaction: discord.Interaction, rating: app_commands.Choice[str], tag1: str, tag2: str | None = None):
+async def cleanratedimage(interaction: discord.Interaction, rating: app_commands.Choice[str], tag1: str, tag2: str | None = None):
     await search_image(interaction, rating.value, tag1, tag2, clean=True, rated_command=True)
 
 @bot.tree.error
