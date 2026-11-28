@@ -220,19 +220,30 @@ DANBOORU_USER_ID = os.environ['DANBOORU_USER_ID']
 AUTOCOMPLETE_KEY = os.environ['DANBOORU_AUTOCOMPLETE_KEY']
 API_URL = 'https://danbooru.donmai.us/posts.json'
 AUTOCOMPLETE_URL = 'https://danbooru.donmai.us/autocomplete.json'
+RATINGS = {'general': 'g', 'sensitive': 's', 'questionable': 'q', 'explicit': 'e'}
+# Only individually reviewed adult posts may be delivered for Q/E ratings.
+APPROVED_ADULT_IDS = {
+    int(value.strip())
+    for value in os.getenv('GABII_APPROVED_ADULT_POST_IDS', '').split(',')
+    if value.strip().isdigit()
+}
+
 autocomplete_cache = {}
 api_lock = asyncio.Lock()
 last_request = 0.0
 
 HELP_TEXT = '''options:
 
-1. tag1: required
-2. tag2: optional
-3. use autocomplete to find matching tags
+1. rating: required (general / sensitive / questionable / explicit)
+2. tag1: required
+3. tag2: optional
+4. image commands work in age-restricted channels only
+5. questionable and explicit require individually approved posts
+6. use autocomplete to find matching tags
 
 example:
 
-/image tag1:touhou tag2:chibi
+/image rating:general tag1:touhou tag2:chibi
 
 i will display a random image from that search
 
@@ -361,7 +372,7 @@ async def tag_autocomplete(interaction: discord.Interaction, current: str):
 async def help_command(interaction: discord.Interaction):
     await interaction.response.send_message(f'```\n{HELP_TEXT.strip()}\n```', ephemeral=True)
 
-async def search_image(interaction, tag1, tag2=None, clean=False):
+async def search_image(interaction, rating, tag1, tag2=None, clean=False):
     tags = list(dict.fromkeys([tag1.lower().strip()] + ([tag2.lower().strip()] if tag2 else [])))
     async def error(message):
         if interaction.response.is_done():
@@ -371,8 +382,26 @@ async def search_image(interaction, tag1, tag2=None, clean=False):
     if not all(valid_tag(tag) for tag in tags):
         await error('Invalid search tags.')
         return
+    if rating not in RATINGS:
+        await error('Invalid rating.')
+        return
+    channel = interaction.channel
+    if isinstance(channel, discord.Thread):
+        channel = channel.parent
+    if not interaction.guild or not getattr(channel, 'is_nsfw', lambda: False)():
+        await error('Image commands are only available in age-restricted channels.')
+        return
+    if rating in {'questionable', 'explicit'} and not APPROVED_ADULT_IDS:
+        await error('No reviewed posts have been approved for this rating.')
+        return
     await interaction.response.defer(thinking=True)
-    params = {'tags': f"rating:general {' '.join(tags)} random:5", 'limit': 5}
+    search_tags = [f"rating:{rating}", *tags]
+    if rating in {'questionable', 'explicit'}:
+        # Limit search to reviewed IDs, and verify membership again below.
+        approved = random.sample(sorted(APPROVED_ADULT_IDS), min(50, len(APPROVED_ADULT_IDS)))
+        search_tags.append('id:' + ','.join(map(str, approved)))
+    search_tags.append('random:5')
+    params = {'tags': ' '.join(search_tags), 'limit': 5}
     auth = aiohttp.BasicAuth(DANBOORU_USERNAME, DANBOORU_API_KEY)
     try:
         await rate_limit()
@@ -392,7 +421,9 @@ async def search_image(interaction, tag1, tag2=None, clean=False):
         valid = []
         max_size = min(getattr(interaction.guild, 'filesize_limit', 10 * 1024 * 1024), 10 * 1024 * 1024)
         for post in posts:
-            if not isinstance(post, dict) or post.get('rating') != 'g' or post.get('is_deleted') or post.get('is_banned'):
+            if not isinstance(post, dict) or post.get('rating') != RATINGS[rating] or post.get('is_deleted') or post.get('is_banned'):
+                continue
+            if rating in {'questionable', 'explicit'} and post.get('id') not in APPROVED_ADULT_IDS:
                 continue
             if post.get('file_ext') not in {'jpg', 'jpeg', 'png', 'gif', 'webp'}:
                 continue
@@ -460,7 +491,7 @@ async def search_image(interaction, tag1, tag2=None, clean=False):
                         embed.set_image(url=f'attachment://{filename}')
                         embed.add_field(
                             name=get_author(post)[:256],
-                            value=f"Score: {post.get('score', 0)} · General",
+                            value=f"Score: {post.get('score', 0)} · {rating.capitalize()}",
                             inline=True
                         )
                         embed.add_field(
@@ -480,19 +511,21 @@ async def search_image(interaction, tag1, tag2=None, clean=False):
     except ValueError:
         await error('Invalid response from Danbooru.')
 
-@bot.tree.command(name='image', description='Retrieve a random Danbooru image.', guild=guild)
-@app_commands.describe(tag1='First search tag', tag2='Second search tag (optional)')
+@bot.tree.command(name='image', description='Retrieve a random Danbooru image.', guild=guild, nsfw=True)
+@app_commands.describe(rating='Image rating', tag1='First search tag', tag2='Second search tag (optional)')
+@app_commands.choices(rating=[app_commands.Choice(name=label.capitalize(), value=label) for label in RATINGS])
 @app_commands.autocomplete(tag1=tag_autocomplete, tag2=tag_autocomplete)
 @app_commands.checks.cooldown(1, 5.0, key=lambda i: i.user.id)
-async def image(interaction: discord.Interaction, tag1: str, tag2: str | None = None):
-    await search_image(interaction, tag1, tag2, clean=False)
+async def image(interaction: discord.Interaction, rating: app_commands.Choice[str], tag1: str, tag2: str | None = None):
+    await search_image(interaction, rating.value, tag1, tag2, clean=False)
 
-@bot.tree.command(name='cleanimage', description='Send the original image with artist credit.', guild=guild)
-@app_commands.describe(tag1='First search tag', tag2='Second search tag (optional)')
+@bot.tree.command(name='cleanimage', description='Send the original image with artist credit.', guild=guild, nsfw=True)
+@app_commands.describe(rating='Image rating', tag1='First search tag', tag2='Second search tag (optional)')
+@app_commands.choices(rating=[app_commands.Choice(name=label.capitalize(), value=label) for label in RATINGS])
 @app_commands.autocomplete(tag1=tag_autocomplete, tag2=tag_autocomplete)
 @app_commands.checks.cooldown(1, 5.0, key=lambda i: i.user.id)
-async def cleanimage(interaction: discord.Interaction, tag1: str, tag2: str | None = None):
-    await search_image(interaction, tag1, tag2, clean=True)
+async def cleanimage(interaction: discord.Interaction, rating: app_commands.Choice[str], tag1: str, tag2: str | None = None):
+    await search_image(interaction, rating.value, tag1, tag2, clean=True)
 
 @bot.tree.error
 async def command_error(interaction, error):
