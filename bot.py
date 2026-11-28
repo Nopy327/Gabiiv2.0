@@ -396,27 +396,37 @@ async def search_image(interaction, rating, tag1, tag2=None, clean=False):
         return
     await interaction.response.defer(thinking=True)
     search_tags = [f"rating:{rating}", *tags]
-    if rating in {'questionable', 'explicit'}:
-        # Limit search to reviewed IDs, and verify membership again below.
-        approved = random.sample(sorted(APPROVED_ADULT_IDS), min(50, len(APPROVED_ADULT_IDS)))
-        search_tags.append('id:' + ','.join(map(str, approved)))
-    search_tags.append('random:5')
-    params = {'tags': ' '.join(search_tags), 'limit': 5}
+    reviewed_only = rating in {'questionable', 'explicit'}
+    if reviewed_only:
+        # Search the full reviewed list in bounded batches, not a random subset.
+        approved = sorted(APPROVED_ADULT_IDS)
+        queries = [
+            {'tags': ' '.join(search_tags + ['id:' + ','.join(map(str, approved[i:i + 50]))]), 'limit': 50}
+            for i in range(0, len(approved), 50)
+        ]
+    else:
+        queries = [{'tags': ' '.join(search_tags + ['random:5']), 'limit': 5}]
     auth = aiohttp.BasicAuth(DANBOORU_USERNAME, DANBOORU_API_KEY)
     try:
-        await rate_limit()
-        async with bot.session.get(API_URL, params=params, auth=auth, allow_redirects=False) as response:
-            if 300 <= response.status < 400:
-                log_redirect(response)
-                await error('Danbooru redirected the request.')
+        posts = []
+        for params in queries:
+            await rate_limit()
+            async with bot.session.get(API_URL, params=params, auth=auth, allow_redirects=False) as response:
+                if 300 <= response.status < 400:
+                    log_redirect(response)
+                    await error('Danbooru redirected the request.')
+                    return
+                if response.status != 200:
+                    errors = {403: 'Danbooru denied access.', 401: 'Invalid Danbooru credentials.', 429: 'Rate limit reached. Try again later.'}
+                    await error(errors.get(response.status, f'Danbooru error: {response.status}'))
+                    return
+                batch = await response.json()
+            if not isinstance(batch, list):
+                await error('Unexpected Danbooru response.')
                 return
-            if response.status != 200:
-                errors = {403: 'Danbooru denied access.', 401: 'Invalid Danbooru credentials.', 429: 'Rate limit reached. Try again later.'}
-                await error(errors.get(response.status, f'Danbooru error: {response.status}'))
-                return
-            posts = await response.json()
-        if not isinstance(posts, list):
-            await error('Unexpected Danbooru response.')
+            posts.extend(batch)
+        if reviewed_only and not posts:
+            await error('No reviewed, approved posts match this rating and these tags.')
             return
         valid = []
         max_size = min(getattr(interaction.guild, 'filesize_limit', 10 * 1024 * 1024), 10 * 1024 * 1024)
@@ -437,7 +447,10 @@ async def search_image(interaction, rating, tag1, tag2=None, clean=False):
             if isinstance(url, str) and url.startswith('https://'):
                 valid.append((post, url))
         if not valid:
-            await error('No matching image found.' if clean else 'No matching medium or large image found. Try again.')
+            if reviewed_only:
+                await error('No approved matching image meets the file requirements.')
+            else:
+                await error('No matching image found.' if clean else 'No matching medium or large image found. Try again.')
             return
         random.shuffle(valid)
         if clean:
