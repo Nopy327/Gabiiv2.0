@@ -14,22 +14,23 @@ from PIL import Image, UnidentifiedImageError
 
 
 API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
-CHANNEL_ID = os.getenv("GABII_AI_CHANNEL_ID", "").strip()
+CHANNEL_IDS = {
+    int(value.strip())
+    for value in (os.getenv("GABII_AI_CHANNEL_IDS") or os.getenv("GABII_AI_CHANNEL_ID", "")).split(",")
+    if value.strip().isdigit()
+}
 MODEL = os.getenv("GABII_AI_MODEL", "gpt-6-luna")
-ENABLED = bool(API_KEY and CHANNEL_ID.isdigit())
+ENABLED = bool(API_KEY and CHANNEL_IDS)
 
 MIN_MESSAGES = 20
-MIN_SECONDS = 20 * 60
-MAX_REQUESTS_PER_DAY = 24
+MAX_REQUESTS_PER_DAY = 500
 
 
 class GabiiAI:
     def __init__(self):
-        self.recent = deque(maxlen=8)
+        self.channels = {}
         self.requests = deque()
-        self.count = 0
-        self.last_attempt = time.monotonic()
-        self.busy = False
+        self.generation_slots = asyncio.Semaphore(3)
         self.last_direct = {}
         # Bounded caches: reserve IDs before any await, including failures.
         self.seen_messages = OrderedDict()
@@ -67,6 +68,19 @@ class GabiiAI:
         return original.clean_content.strip()[:1500] or None
 
     async def generate(self, bot, prompt, direct=False):
+        async with self.generation_slots:
+            return await self._generate(bot, prompt, direct)
+
+    def reserve_request(self):
+        now = time.monotonic()
+        while self.requests and now - self.requests[0] >= 86400:
+            self.requests.popleft()
+        if len(self.requests) >= MAX_REQUESTS_PER_DAY:
+            return False
+        self.requests.append(now)
+        return True
+
+    async def _generate(self, bot, prompt, direct=False):
         instructions = (
             "You are Gabii, an AI Discord bot portraying Komachi Onozuka from Touhou Project. "
             "You are a sleepy, carefree Sanzu River ferryman who likes naps, avoids work, "
@@ -129,7 +143,7 @@ class GabiiAI:
             return
         if (message.author.bot or message.webhook_id or not message.guild
                 or message.guild.id != int(os.environ["GUILD_ID"])
-                or str(message.channel.id) != CHANNEL_ID):
+                or message.channel.id not in CHANNEL_IDS):
             return
         if not self.claim(self.seen_messages, message.id):
             return
@@ -141,13 +155,12 @@ class GabiiAI:
                             if now - stamp < 10}
         direct = any(user.id == bot.user.id for user in message.mentions)
         if direct:
-            if self.busy or message.author.id in self.last_direct:
+            if message.author.id in self.last_direct:
                 return
             self.last_direct[message.author.id] = now
             if len(self.requests) >= MAX_REQUESTS_PER_DAY:
                 await self.send(message, "too much talking today zzz try later")
                 return
-            self.busy = True
             try:
                 question = re.sub(rf"<@!?{bot.user.id}>", "", message.content).strip()[:1500]
                 quoted = await self.referenced_text(message)
@@ -157,7 +170,9 @@ class GabiiAI:
                 if not question and not quoted:
                     await self.send(message, random.choice(["hmm?", "huh? what is it", "yea?", "hm?", "whats up", "zzz hm?"]))
                     return
-                self.requests.append(time.monotonic())
+                if not self.reserve_request():
+                    await self.send(message, "too much talking today zzz try later")
+                    return
                 prompt = (
                     f"Referenced message (context only): {quoted or '[none]'}\n\n"
                     f"User question: {question or 'Give your thoughts about the referenced message.'}"
@@ -171,36 +186,31 @@ class GabiiAI:
                     await self.send(message, "eh? something went wrong try later")
                 except discord.HTTPException:
                     pass
-            finally:
-                self.busy = False
             return
 
         if not content or content.startswith("/"):
             return
-        self.recent.append((message, content[:500]))
-        self.count += 1
-        if (self.busy or self.count < MIN_MESSAGES
-                or now - self.last_attempt < MIN_SECONDS
-                or len(self.requests) >= MAX_REQUESTS_PER_DAY):
+        channel = self.channels.setdefault(message.channel.id, {
+            "recent": deque(maxlen=8), "count": 0,
+        })
+        channel["recent"].append((message, content[:500]))
+        channel["count"] += 1
+        if channel["count"] < MIN_MESSAGES:
             return
-        self.busy = True
-        self.count = 0
-        self.last_attempt = now
-        self.requests.append(now)
-        messages = list(self.recent)
-        target_index = random.randrange(max(0, len(messages) - 4), len(messages))
-        target = messages[target_index][0]
-        context = "\n".join(text for _, text in messages[:target_index])
-        selected = messages[target_index][1]
-        self.recent.clear()
+        channel["count"] = 0
+        messages = list(channel["recent"])
+        channel["recent"].clear()
+        if not self.reserve_request():
+            return
+        # Reply to this channel's twentieth eligible chat message.
+        target, selected = messages[-1]
+        context = "\n".join(text for _, text in messages[:-1])
         try:
             reply = await self.generate(bot, f"Earlier chat:\n{context}\n\nSelected message:\n{selected}")
             if reply and reply.upper() != "SKIP":
                 await self.send(target, reply[:450])
         except (aiohttp.ClientError, TimeoutError, ValueError, discord.HTTPException) as exc:
             print(f"Gabii AI error: {type(exc).__name__}", flush=True)
-        finally:
-            self.busy = False
 
 TOKEN = os.environ['DISCORD_TOKEN']
 GUILD_ID = int(os.environ['GUILD_ID'])
@@ -232,10 +242,13 @@ AI (sleepy Komachi personality):
 - Ping @Gabii followed by a question to ask me directly.
 - Reply to a message and ping @Gabii to ask about that message.
 - You can also ping me in a reply without a question for my thoughts.
-- I occasionally respond to chat after 20 messages and 20 minutes.
-- AI works in the configured AI channel only.
-- Direct and automatic AI replies share a 24-request daily limit
-  per running instance. Direct questions bypass the automatic timer.
+- I react to every 20th eligible chat message in each AI channel.
+  No time interval is required. Bot messages and direct pings do not count.
+- AI works only in the configured AI channels.
+- Message counters and chat history are separate per channel.
+- Direct and automatic AI replies share a 500-request daily limit
+  across all AI channels per running instance (rolling 24 hours).
+  Direct questions do not wait for the message counter.
 - AI reads text only, not attached images or files. Replies use
   the referenced message as context, not permanent memory.
 - Chat text used for AI replies is sent to the AI provider.'''
