@@ -599,7 +599,7 @@ async def search_image(interaction, rating, tag1, tag2=None, clean=False, rated_
     attempts = 3
     try:
         for _ in range(attempts):
-            params = {'tags': ' '.join([f"rating:{rating}", *tags]), 'random': 'true', 'limit': 5}
+            params = {'tags': ' '.join([f"rating:{rating}", *tags, 'random:5']), 'limit': 5}
             await rate_limit()
             async with bot.session.get(API_URL, params=params, auth=auth, allow_redirects=False) as response:
                 if 300 <= response.status < 400:
