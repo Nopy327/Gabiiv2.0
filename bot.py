@@ -528,6 +528,8 @@ HELP_TEXT = '''options:
 4. /image and /cleanimage: general rating, all server channels
 5. /ratedimage and /cleanratedimage: age-restricted channels only
 6. use autocomplete to find matching tags
+7. any = general/sensitive images; general-rated videos only
+8. video or animated tags can return MP4/WebM with original audio
 
 example:
 
@@ -677,7 +679,7 @@ async def search_image(interaction, rating, tag1, tag2=None, clean=False, rated_
     if not all(valid_tag(tag) for tag in tags):
         await error('Invalid search tags.')
         return
-    if rating not in RATINGS:
+    if rating not in RATINGS and rating != 'any':
         await error('Invalid rating.')
         return
     if not interaction.guild:
@@ -689,13 +691,24 @@ async def search_image(interaction, rating, tag1, tag2=None, clean=False, rated_
     if (rated_command or rating != 'general') and not age_restricted_channel(interaction.channel):
         await error('This command is only available in age-restricted channels.')
         return
+    # 'any' covers general and sensitive still images, never explicit content.
+    wants_video = any(t in {'video', 'sound', 'mp4', 'webm'} for t in tags)
+    wants_animation = wants_video or 'animated' in tags
+    tags = list(dict.fromkeys('video' if t in {'mp4', 'webm'} else t for t in tags))
+    if wants_video and rating not in {'general', 'any'}:
+        await error('Video attachments are supported for general-rated media only.')
+        return
     await interaction.response.defer(thinking=True)
     auth = aiohttp.BasicAuth(DANBOORU_USERNAME, DANBOORU_API_KEY)
     seen_ids = set()
     attempts = 3
     try:
-        for _ in range(attempts):
-            params = {'tags': ' '.join([f"rating:{rating}", *tags, 'random:5']), 'limit': 5}
+        for attempt in range(attempts):
+            if rating == 'any':
+                search_rating = 'general' if wants_animation or attempt % 2 == 0 else 'sensitive'
+            else:
+                search_rating = rating
+            params = {'tags': ' '.join([f"rating:{search_rating}", *tags, 'random:5']), 'limit': 5}
             await rate_limit()
             async with bot.session.get(API_URL, params=params, auth=auth, allow_redirects=False) as response:
                 if 300 <= response.status < 400:
@@ -715,11 +728,21 @@ async def search_image(interaction, rating, tag1, tag2=None, clean=False, rated_
             for post in posts:
                 if isinstance(post, dict) and post.get('id') in seen_ids:
                     continue
-                if not isinstance(post, dict) or post.get('rating') != RATINGS[rating] or post.get('is_deleted') or post.get('is_banned'):
+                if not isinstance(post, dict) or post.get('rating') != RATINGS[search_rating] or post.get('is_deleted') or post.get('is_banned'):
                     continue
-                if post.get('file_ext') not in {'jpg', 'jpeg', 'png', 'gif', 'webp'}:
+                ext = post.get('file_ext')
+                is_video = ext in {'mp4', 'webm'}
+                if is_video:
+                    if not wants_animation or search_rating != 'general':
+                        continue
+                    size = post.get('file_size')
+                    if not isinstance(size, int) or not 0 < size <= max_size:
+                        continue
+                elif wants_video or ext not in {'jpg', 'jpeg', 'png', 'gif', 'webp'}:
                     continue
-                if clean:
+                if is_video:
+                    pass  # Video uploads are bounded by file size, not Pillow dimensions.
+                elif clean:
                     if (post.get('file_size') or 0) > max_size:
                         continue
                 else:
@@ -732,6 +755,42 @@ async def search_image(interaction, rating, tag1, tag2=None, clean=False, rated_
             if not valid:
                 continue
             random.shuffle(valid)
+            # Upload playable original media; preserve audio and avoid image decoding.
+            for post, url in valid:
+                ext = post.get('file_ext')
+                if ext not in {'mp4', 'webm'}:
+                    continue
+                try:
+                    parsed = urlsplit(url)
+                    if (parsed.scheme != 'https' or parsed.hostname != 'cdn.donmai.us'
+                            or parsed.port not in (None, 443) or parsed.username or parsed.password):
+                        continue
+                    with io.BytesIO() as buffer:
+                        async with bot.session.get(url, allow_redirects=False,
+                                timeout=aiohttp.ClientTimeout(total=25)) as response:
+                            if response.status != 200:
+                                continue
+                            async for chunk in response.content.iter_chunked(65536):
+                                if buffer.tell() + len(chunk) > max_size:
+                                    break
+                                buffer.write(chunk)
+                            else:
+                                buffer.seek(0)
+                                header = buffer.read(16)
+                                if not ((ext == 'mp4' and header[4:8] == b'ftyp') or
+                                        (ext == 'webm' and header.startswith(b'\x1a\x45\xdf\xa3'))):
+                                    continue
+                                buffer.seek(0)
+                                caption = f'Author: {get_author(post)}'
+                                if not clean:
+                                    caption += f"\nScore: {post.get('score', 0)} · General\n<https://safebooru.donmai.us/posts/{post['id']}>"
+                                await interaction.followup.send(content=caption[:2000],
+                                    file=discord.File(buffer, filename=f"gabii-{post['id']}.{ext}"),
+                                    allowed_mentions=discord.AllowedMentions.none())
+                                return
+                except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+                    continue
+            valid = [(post, url) for post, url in valid if post.get('file_ext') not in {'mp4', 'webm'}]
             if clean:
                 for post, url in valid:
                     try:
@@ -783,7 +842,7 @@ async def search_image(interaction, rating, tag1, tag2=None, clean=False, rated_
                             embed.set_image(url=f'attachment://{filename}')
                             embed.add_field(
                                 name=get_author(post)[:256],
-                                value=f"Score: {post.get('score', 0)} · {rating.capitalize()}",
+                                value=f"Score: {post.get('score', 0)} · {search_rating.capitalize()}",
                                 inline=True
                             )
                             embed.add_field(
@@ -820,7 +879,7 @@ async def cleanimage(interaction: discord.Interaction, tag1: str, tag2: str | No
 
 @bot.tree.command(name='ratedimage', description='Retrieve a random Danbooru image.', guild=guild, nsfw=True)
 @app_commands.describe(rating='Image rating', tag1='First search tag', tag2='Second search tag (optional)')
-@app_commands.choices(rating=[app_commands.Choice(name=label.capitalize(), value=label) for label in RATINGS])
+@app_commands.choices(rating=[app_commands.Choice(name=label.capitalize(), value=label) for label in RATINGS] + [app_commands.Choice(name='Any (general/sensitive)', value='any')])
 @app_commands.autocomplete(tag1=tag_autocomplete, tag2=tag_autocomplete)
 @app_commands.checks.cooldown(1, 5.0, key=lambda i: i.user.id)
 async def ratedimage(interaction: discord.Interaction, rating: app_commands.Choice[str], tag1: str, tag2: str | None = None):
@@ -828,7 +887,7 @@ async def ratedimage(interaction: discord.Interaction, rating: app_commands.Choi
 
 @bot.tree.command(name='cleanratedimage', description='Send the original image with artist credit.', guild=guild, nsfw=True)
 @app_commands.describe(rating='Image rating', tag1='First search tag', tag2='Second search tag (optional)')
-@app_commands.choices(rating=[app_commands.Choice(name=label.capitalize(), value=label) for label in RATINGS])
+@app_commands.choices(rating=[app_commands.Choice(name=label.capitalize(), value=label) for label in RATINGS] + [app_commands.Choice(name='Any (general/sensitive)', value='any')])
 @app_commands.autocomplete(tag1=tag_autocomplete, tag2=tag_autocomplete)
 @app_commands.checks.cooldown(1, 5.0, key=lambda i: i.user.id)
 async def cleanratedimage(interaction: discord.Interaction, rating: app_commands.Choice[str], tag1: str, tag2: str | None = None):
