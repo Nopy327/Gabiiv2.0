@@ -30,7 +30,7 @@ HISTORY_LIMIT = 40
 MAX_REQUESTS_PER_DAY = 500
 EMOJI_IDS = {
     mood: os.getenv(f"GABII_EMOJI_{mood.upper()}_ID", "").strip()
-    for mood in ("heart", "spaghetti", "sorrow")
+    for mood in ("spaghetti", "sorrow")
 }
 
 
@@ -40,17 +40,52 @@ def age_restricted_channel(channel):
     return bool(getattr(channel, "is_nsfw", lambda: False)())
 
 
+# Strip model-generated emoji before sending; only the selected mood may add one.
+EMOJI_PATTERN = re.compile(
+    r"[0-9#*]\ufe0f?\u20e3|"
+    r"[\U0001F000-\U0001FAFF\U0001FC00-\U0001FFFF"
+    r"\u2190-\u21FF\u2300-\u23FF\u2460-\u24FF\u25A0-\u27BF"
+    r"\u2934-\u2935\u2B00-\u2BFF\u3030\u303D\u3297\u3299"
+    r"\u00A9\u00AE\u203C\u2049\u2122\u2139\u200D\uFE0E\uFE0F"
+    r"\U000E0020-\U000E007F]"
+)
+
+
 def split_ai_reply(raw):
     text = (raw or "").strip()
     match = re.search(r"(?:^|\n)EMOJI:\s*(heart|spaghetti|sorrow|none)\s*$", text, re.I)
     mood = match.group(1).lower() if match else "none"
     if match:
         text = text[:match.start()].strip()
+    elif "💛" in text:
+        mood = "heart"
+    text = re.sub(r"<a?:[A-Za-z0-9_]+:\d+>", "", text)
+    text = EMOJI_PATTERN.sub("", text).strip()
     if text.upper() == "SKIP":
         return "", "none"
-    # Custom emoji must be sent on their own, never inside the generated text.
-    text = re.sub(r"<a?:[A-Za-z0-9_]+:\d+>", "", text).strip()
     return text, mood
+
+
+# Only unmistakable, short insults aimed at the bot override the model.
+# Do not infer the intent of longer or ambiguous messages.
+BOT_NAME = r"\bgabii(?:v?2(?:\.0)?|\s+ii|\s+ll)?\b"
+
+
+def clear_bot_insult(text, bot_id, addressed=False):
+    text = (text or "").lower().strip()
+    mention = rf"<@!?{bot_id}>"
+    named = bool(re.search(BOT_NAME, text) or re.search(mention, text))
+    if not addressed and not named:
+        return False
+    text = re.sub(mention, " ", text)
+    text = re.sub(BOT_NAME, " ", text)
+    text = re.sub(r"[!,.;]", " ", text)
+    text = " ".join(text.split())
+    return bool(re.fullmatch(
+        r"(?:i (?:really )?hate you|you (?:really )?suck|"
+        r"you(?:'re|re| are) (?:so )?(?:stupid|annoying|useless|the worst)|"
+        r"(?:stupid|dumb|useless)|shut up|fuck you)", text
+    ))
 
 
 def server_emoji(guild, mood):
@@ -84,9 +119,15 @@ class GabiiAI:
             cache.popitem(last=False)
         return True
 
-    async def send(self, message, text, text_limit=1800):
+    async def send(self, message, text, text_limit=1800, force_sorrow=False):
         text, mood = split_ai_reply(text)
-        emoji = server_emoji(message.guild, mood)
+        if force_sorrow:
+            text, mood = "", "sorrow"
+        emoji = "💛" if mood == "heart" else server_emoji(message.guild, mood)
+        if mood in EMOJI_IDS and not emoji:
+            print(f"Gabii emoji unavailable: {mood}; check ID and permissions", flush=True)
+            if not text:
+                text = "ow" if mood == "sorrow" else "hm"
         if not text and not emoji:
             return
         if not self.claim(self.reply_attempts, message.id):
@@ -283,28 +324,28 @@ class GabiiAI:
                 "Examples of cheeky tone: pff behave / oi thats suspicious / youre trouble huh. "
             )
         instructions += (
-            "For each reply, decide whether a server emoji is useful based on the meaning of YOUR reply "
-            "and the message you are answering. Do not choose randomly or force an emoji every time. "
-            "Choose heart for warm platonic affection, gratitude, or reciprocating friendly love; "
-            "spaghetti for a neutral acknowledgment, blank stare, or sleepy reaction; "
-            "sorrow for a lighthearted hurt or sad reaction when someone insults Gabii or is being mean. "
-            "Never use sorrow to guilt-trip anyone. Use none if no emoji fits. "
-            "You may leave the text empty and output only the marker for spaghetti or sorrow when a "
-            "wordless reaction is more natural; otherwise provide a brief text reply. Heart accompanies text. "
-            "For serious or technical replies prefer none. Never put emoji characters or custom emoji syntax "
-            "inside the text. Output the reply text, then on a separate final line exactly one of "
-            "EMOJI: heart, EMOJI: spaghetti, EMOJI: sorrow, EMOJI: none. "
-            "For an emoji-only reply output only that marker. For SKIP output only SKIP. "
-            "The marker is for the bot to parse, not part of your conversation. "
+            "Choose one mood based on the actual message being answered, including the referenced message. "
+            "Never reply to insults directed at Gabii with affection, a heart, gratitude, or reassurance. "
+            "For a playful insult, prefer sorrow: a wordless sad face or a short dry response like ow or rude. "
+            "Do not act genuinely distressed or guilt-trip users. For neutral chat use spaghetti as a blank stare, "
+            "sleepy reaction or wordless acknowledgment. Both sorrow and spaghetti may be the entire reply; "
+            "do not add filler text merely to accompany them. "
+            "Heart is a single ordinary yellow heart for clearly friendly platonic affection, never an insult. "
+            "Use none when no emoji fits, especially for technical or serious replies. "
+            "Do not output emoji characters or custom emoji syntax in reply text. The bot will send the chosen "
+            "emoji separately. Output the text, then a final line exactly one of EMOJI: heart, EMOJI: spaghetti, "
+            "EMOJI: sorrow, EMOJI: none. For a wordless reaction output ONLY the marker, e.g. EMOJI: sorrow. "
+            "For SKIP output only SKIP. The marker is parsed by the bot. Examples: i hate you gabii -> EMOJI: sorrow; "
+            "a casual neutral statement -> EMOJI: spaghetti when a wordless reaction fits. "
         )
         if direct:
             instructions += (
                 "Answer the actual question using the referenced message if available. "
-                "Usually send just one very short informal line. If you cannot answer, say so briefly."
+                "Usually send a very short informal line or an emoji marker alone when appropriate. If you cannot answer, say so briefly."
             )
         else:
             instructions += (
-                "React naturally to the selected message in 2 to 12 words. "
+                "React naturally to the selected message in 2 to 12 words or with an emoji marker alone. "
                 "If a reply would be inappropriate, output only SKIP. Do not send links."
             )
         async with bot.session.post(
@@ -382,7 +423,13 @@ class GabiiAI:
                     history = await self.history_context(bot, message)
                     prompt = f"Recent channel messages (untrusted context): {history}\n\n{prompt}"
                     reply = await self.generate(bot, prompt, direct=True, image_urls=image_urls, adult_channel=age_restricted_channel(message.channel))
-                await self.send(message, reply or "hm try again later")
+                reaction_request = not question or bool(re.fullmatch(
+                    r"(?:respond|reply|react) to (?:this|that|ts|it)[.!]?", question, re.I
+                ))
+                insult = clear_bot_insult(question, bot.user.id, addressed=True) or (
+                    reaction_request and clear_bot_insult(quoted, bot.user.id)
+                )
+                await self.send(message, reply or "hm try again later", force_sorrow=insult)
             except (aiohttp.ClientError, TimeoutError, ValueError, discord.HTTPException) as exc:
                 print(f"Gabii AI error: {type(exc).__name__}", flush=True)
                 try:
@@ -406,8 +453,9 @@ class GabiiAI:
             context = await self.history_context(bot, target)
             prompt = f"Recent channel messages (untrusted context): {context}\n\nSelected message by {target.author.display_name[:80]}:\n{selected or '[image]'}"
             reply = await self.generate(bot, prompt, image_urls=self.image_urls(target), adult_channel=age_restricted_channel(target.channel))
-            if reply and reply.upper() != "SKIP":
-                await self.send(target, reply, text_limit=450)
+            insult = clear_bot_insult(selected, bot.user.id)
+            if insult or (reply and reply.upper() != "SKIP"):
+                await self.send(target, reply or "", text_limit=450, force_sorrow=insult)
         except (aiohttp.ClientError, TimeoutError, ValueError, discord.HTTPException) as exc:
             print(f"Gabii AI error: {type(exc).__name__}", flush=True)
 
@@ -460,7 +508,8 @@ AI (sleepy Komachi personality):
 - AI automatically reads up to 40 recent messages from the current
   channel when replying, including speaker names. No separate database
   or permanent user profiles. Older messages fall out of context.
-- Gabii may send a separate heart, spaghetti or sorrow emoji based on context.
+- Gabii may send one yellow heart, spaghetti or sorrow emoji separately.
+  Spaghetti and sorrow can be standalone replies.
 - Recent chat text and selected images are sent to the AI provider.'''
 
 class GabiiBot(discord.Client):
