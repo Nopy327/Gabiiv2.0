@@ -3,7 +3,8 @@ import re
 import io
 import base64
 import json
-from urllib.parse import urlsplit
+import logging
+from urllib.parse import urlsplit, quote, quote_plus
 import time
 import asyncio
 import random
@@ -158,7 +159,7 @@ class GabiiAI:
         return True
 
     async def send(self, message, text, text_limit=1800, force_sorrow=False):
-        text, mood = split_ai_reply(text)
+        text, mood = split_ai_reply(redact_secrets(text or ""))
         if force_sorrow:
             mood = "sorrow"
         emoji = "💛" if mood == "heart" else server_emoji(message.guild, mood)
@@ -393,7 +394,7 @@ class GabiiAI:
                 "max_output_tokens": 256,
                 "instructions": instructions,
                 "input": [{"role": "user", "content": [
-                    {"type": "input_text", "text": prompt}, *images
+                    {"type": "input_text", "text": redact_secrets(prompt)}, *images
                 ]}],
             },
             timeout=aiohttp.ClientTimeout(total=25),
@@ -513,7 +514,63 @@ DANBOORU_USER_ID = os.environ['DANBOORU_USER_ID']
 AUTOCOMPLETE_KEY = os.environ['DANBOORU_AUTOCOMPLETE_KEY']
 API_URL = 'https://danbooru.donmai.us/posts.json'
 AUTOCOMPLETE_URL = 'https://danbooru.donmai.us/autocomplete.json'
+RULE34_USER_ID = os.getenv('RULE34_USER_ID', '').strip()
+RULE34_API_KEY = os.getenv('RULE34_API_KEY', '').strip()
+RULE34_API_URL = 'https://api.rule34.xxx/index.php'
 RATINGS = {'general': 'g', 'sensitive': 's', 'questionable': 'q', 'explicit': 'e'}
+
+
+def credential_strings():
+    values = {API_KEY, TOKEN, DANBOORU_API_KEY, AUTOCOMPLETE_KEY, RULE34_API_KEY}
+    for key in (DANBOORU_API_KEY, AUTOCOMPLETE_KEY):
+        if key:
+            values.add(base64.b64encode(f'{DANBOORU_USERNAME}:{key}'.encode()).decode())
+    return sorted({form for value in values if value for form in
+                   (value, quote(value, safe=''), quote_plus(value, safe=''))},
+                  key=len, reverse=True)
+
+
+SECRET_STRINGS = credential_strings()
+
+
+def redact_secrets(value):
+    text = str(value)
+    for secret in SECRET_STRINGS:
+        text = text.replace(secret, '[REDACTED]')
+    return text
+
+
+class RedactingFormatter(logging.Formatter):
+    def format(self, record):
+        return redact_secrets(super().format(record))
+
+
+def configure_safe_logging():
+    handler = logging.StreamHandler()
+    handler.setFormatter(RedactingFormatter('%(levelname)s %(name)s: %(message)s'))
+    logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
+    # Do not enable verbose HTTP tracing, which can contain authenticated URLs.
+    logging.getLogger('aiohttp').setLevel(logging.WARNING)
+
+
+# Media requests never carry credentials and must not follow redirects.
+def allowed_media_url(url, source):
+    try:
+        p = urlsplit(url)
+        if (p.scheme != 'https' or p.port not in (None, 443) or
+                p.username is not None or p.password is not None or not p.hostname):
+            return False
+        if source == 'danbooru':
+            return p.hostname == 'cdn.donmai.us'
+        if source == 'rule34':
+            return p.hostname == 'rule34.xxx' or p.hostname.endswith('.rule34.xxx')
+        return False
+    except (TypeError, ValueError):
+        return False
+
+
+MAX_ACTIVE_MEDIA_SEARCHES = 3
+active_media_searches = 0
 
 
 autocomplete_cache = {}
@@ -530,6 +587,9 @@ HELP_TEXT = '''options:
 6. use autocomplete to find matching tags
 7. any = general/sensitive images; general-rated videos only
 8. video or animated tags can return MP4/WebM with original audio
+9. compatible rated searches randomly use Danbooru or Rule34 when
+   RULE34_USER_ID and RULE34_API_KEY are configured; /image and /cleanimage
+   use Danbooru only
 
 example:
 
@@ -573,12 +633,17 @@ class GabiiBot(discord.Client):
     async def setup_hook(self):
         self.session = aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=30),
-            headers={'User-Agent': f'Gabiiv2.0/2.0 (user #{DANBOORU_USER_ID})'},
+            headers={'User-Agent': 'Gabiiv2.0/2.0'},
+            connector=aiohttp.TCPConnector(limit=16, limit_per_host=6),
+            cookie_jar=aiohttp.DummyCookieJar(),
+            trust_env=False,
         )
         await self.tree.sync(guild=discord.Object(id=GUILD_ID))
 
     async def on_ready(self):
-        print(f'Online: {self.user}; AI enabled: {ENABLED}', flush=True)
+        print(redact_secrets(f'Online: {self.user}; AI enabled: {ENABLED}'), flush=True)
+        if bool(RULE34_USER_ID) != bool(RULE34_API_KEY):
+            print('Rule34 source disabled: configure both RULE34_USER_ID and RULE34_API_KEY.', flush=True)
 
     async def on_message(self, message):
         await self.ai.on_message(self, message)
@@ -600,22 +665,49 @@ async def rate_limit():
         last_request = time.monotonic()
 
 def valid_tag(tag):
-    return bool(re.fullmatch(r'[a-z0-9_()-]+', tag)) and not tag.startswith('-') and tag not in {'or', 'and', 'not'}
+    return bool(len(tag) <= 100 and re.fullmatch(r'[a-z0-9_()-]+', tag)) and not tag.startswith('-') and tag not in {'or', 'and', 'not'}
 
 def get_author(post):
     artists = [a.replace('_', ' ') for a in post.get('tag_string_artist', '').split() if a not in {'artist_request', 'unknown_artist', 'anonymous_artist'}]
-    return discord.utils.escape_markdown(', '.join(artists))[:1800] if artists else 'Unknown'
+    return discord.utils.escape_markdown(redact_secrets(', '.join(artists)))[:1800] if artists else 'Unknown'
 
-def log_redirect(response):
-    location = response.headers.get('Location')
-    if not location:
-        print('Danbooru redirect: missing location', flush=True)
-        return
-    try:
-        target = response.url.join(response.url.__class__(location))
-        print(f'Danbooru redirect: {target.host}{target.path}', flush=True)
-    except (ValueError, TypeError):
-        print('Invalid redirect destination', flush=True)
+def normalize_rule34_post(post):
+    if not isinstance(post, dict):
+        return None
+    post_id = post.get('id')
+    if not str(post_id).isdigit():
+        return None
+    image = post.get('image')
+    url = post.get('file_url')
+    if not isinstance(url, str) or not url.startswith('https://'):
+        return None
+    parsed_url = urlsplit(url)
+    if (parsed_url.port not in (None, 443) or parsed_url.username or parsed_url.password
+            or (parsed_url.hostname != 'rule34.xxx' and
+                not (parsed_url.hostname or '').endswith('.rule34.xxx'))):
+        return None
+    ext = os.path.splitext(image)[1].lstrip('.').lower() if isinstance(image, str) else ''
+    if not ext:
+        ext = os.path.splitext(urlsplit(url).path)[1].lstrip('.').lower()
+    rating = {'safe': 'g', 'questionable': 'q', 'explicit': 'e'}.get(post.get('rating'))
+    return {
+        **post,
+        'file_url': url,
+        'file_ext': ext,
+        'image_width': post.get('width'),
+        'image_height': post.get('height'),
+        'rating': rating,
+        'is_deleted': post.get('status') not in (None, 'active'),
+    }
+
+def post_page_url(post, source):
+    if source == 'rule34':
+        return f"https://rule34.xxx/index.php?page=post&s=view&id={post['id']}"
+    return f"https://danbooru.donmai.us/posts/{post['id']}"
+
+def log_redirect(response, source='Danbooru'):
+    # A redirect URL can contain secrets even in the path; never log it.
+    print(f'{source} redirect: HTTP {response.status}; blocked', flush=True)
 
 async def fetch_suggestions(term):
     await rate_limit()
@@ -670,6 +762,18 @@ async def help_command(interaction: discord.Interaction):
     await interaction.response.send_message(f'```\n{HELP_TEXT.strip()}\n```', ephemeral=True)
 
 async def search_image(interaction, rating, tag1, tag2=None, clean=False, rated_command=False):
+    global active_media_searches
+    if active_media_searches >= MAX_ACTIVE_MEDIA_SEARCHES:
+        await interaction.response.send_message('Bot is busy. Try again shortly.', ephemeral=True)
+        return
+    active_media_searches += 1
+    try:
+        await _search_image(interaction, rating, tag1, tag2, clean, rated_command)
+    finally:
+        active_media_searches -= 1
+
+
+async def _search_image(interaction, rating, tag1, tag2=None, clean=False, rated_command=False):
     tags = list(dict.fromkeys([tag1.lower().strip()] + ([tag2.lower().strip()] if tag2 else [])))
     async def error(message):
         if interaction.response.is_done():
@@ -682,8 +786,8 @@ async def search_image(interaction, rating, tag1, tag2=None, clean=False, rated_
     if rating not in RATINGS and rating != 'any':
         await error('Invalid rating.')
         return
-    if not interaction.guild:
-        await error('Image commands are only available in the server.')
+    if not interaction.guild or interaction.guild.id != GUILD_ID:
+        await error('Image commands are only available in the configured server.')
         return
     if not rated_command and rating != 'general':
         await error('This command only supports the general rating.')
@@ -700,35 +804,59 @@ async def search_image(interaction, rating, tag1, tag2=None, clean=False, rated_
         return
     await interaction.response.defer(thinking=True)
     auth = aiohttp.BasicAuth(DANBOORU_USERNAME, DANBOORU_API_KEY)
+    sources = ['danbooru']
+    if (rated_command and not wants_animation and RULE34_USER_ID and RULE34_API_KEY
+            and rating in {'general', 'questionable', 'explicit'}):
+        sources.append('rule34')
     seen_ids = set()
     attempts = 3
+    source = 'danbooru'
     try:
         for attempt in range(attempts):
             if rating == 'any':
                 search_rating = 'general' if wants_animation or attempt % 2 == 0 else 'sensitive'
             else:
                 search_rating = rating
-            params = {'tags': ' '.join([f"rating:{search_rating}", *tags, 'random:5']), 'limit': 5}
+            source = random.choice(sources)
+            if source == 'rule34':
+                rule34_rating = {'general': 'safe', 'questionable': 'questionable', 'explicit': 'explicit'}[search_rating]
+                params = {
+                    'page': 'dapi', 's': 'post', 'q': 'index', 'json': 1, 'limit': 5,
+                    'tags': ' '.join([f'rating:{rule34_rating}', *tags, 'order:random']),
+                    'user_id': RULE34_USER_ID, 'api_key': RULE34_API_KEY,
+                }
+                api_url = RULE34_API_URL
+                request_auth = None
+            else:
+                params = {'tags': ' '.join([f"rating:{search_rating}", *tags, 'random:5']), 'limit': 5}
+                api_url = API_URL
+                request_auth = auth
             await rate_limit()
-            async with bot.session.get(API_URL, params=params, auth=auth, allow_redirects=False) as response:
+            async with bot.session.get(api_url, params=params, auth=request_auth, allow_redirects=False) as response:
                 if 300 <= response.status < 400:
-                    log_redirect(response)
-                    await error('Danbooru redirected the request.')
+                    log_redirect(response, source.capitalize())
+                    await error(f'{source.capitalize()} redirected the request.')
                     return
                 if response.status != 200:
                     errors = {403: 'Danbooru denied access.', 401: 'Invalid Danbooru credentials.', 429: 'Rate limit reached. Try again later.'}
-                    await error(errors.get(response.status, f'Danbooru error: {response.status}'))
+                    if source == 'rule34':
+                        errors = {403: 'Rule34 denied access.', 401: 'Invalid Rule34 credentials.', 429: 'Rule34 rate limit reached. Try again later.'}
+                    await error(errors.get(response.status, f'{source.capitalize()} error: {response.status}'))
                     return
                 posts = await response.json()
+            if source == 'rule34' and isinstance(posts, list):
+                posts = [normalized for post in posts if (normalized := normalize_rule34_post(post))]
             if not isinstance(posts, list):
-                await error('Unexpected Danbooru response.')
+                await error(f'Unexpected {source.capitalize()} response.')
                 return
             valid = []
             max_size = min(getattr(interaction.guild, 'filesize_limit', 10 * 1024 * 1024), 10 * 1024 * 1024)
             for post in posts:
-                if isinstance(post, dict) and post.get('id') in seen_ids:
+                if isinstance(post, dict) and (source, str(post.get('id'))) in seen_ids:
                     continue
                 if not isinstance(post, dict) or post.get('rating') != RATINGS[search_rating] or post.get('is_deleted') or post.get('is_banned'):
+                    continue
+                if not str(post.get('id', '')).isascii() or not str(post.get('id', '')).isdigit():
                     continue
                 ext = post.get('file_ext')
                 is_video = ext in {'mp4', 'webm'}
@@ -749,9 +877,9 @@ async def search_image(interaction, rating, tag1, tag2=None, clean=False, rated_
                     if (post.get('image_width') or 0) < 600 or (post.get('image_height') or 0) < 400:
                         continue
                 url = post.get('file_url')
-                if isinstance(url, str) and url.startswith('https://'):
+                if isinstance(url, str) and allowed_media_url(url, source):
                     valid.append((post, url))
-                    seen_ids.add(post.get('id'))
+                    seen_ids.add((source, str(post.get('id'))))
             if not valid:
                 continue
             random.shuffle(valid)
@@ -795,29 +923,36 @@ async def search_image(interaction, rating, tag1, tag2=None, clean=False, rated_
                 for post, url in valid:
                     try:
                         with io.BytesIO() as buffer:
-                            async with bot.session.get(url) as response:
+                            async with bot.session.get(url, allow_redirects=False, timeout=aiohttp.ClientTimeout(total=25)) as response:
                                 if response.status != 200:
                                     continue
                                 oversized = False
                                 async for chunk in response.content.iter_chunked(65536):
-                                    buffer.write(chunk)
-                                    if buffer.tell() > max_size:
+                                    if buffer.tell() + len(chunk) > max_size:
                                         oversized = True
                                         break
+                                    buffer.write(chunk)
                                 if oversized or buffer.tell() == 0:
                                     continue
                             buffer.seek(0)
-                            filename = f"{post['id']}.{post['file_ext']}"
+                            with Image.open(buffer) as actual:
+                                extensions = {'JPEG': 'jpg', 'PNG': 'png', 'GIF': 'gif', 'WEBP': 'webp'}
+                                ext = extensions.get(actual.format)
+                                if not ext or actual.width * actual.height > 40_000_000:
+                                    continue
+                                actual.verify()
+                            buffer.seek(0)
+                            filename = f"{post['id']}.{ext}"
                             await interaction.followup.send(content=f'Author: {get_author(post)}', file=discord.File(buffer, filename=filename), allowed_mentions=discord.AllowedMentions.none())
                             return
-                    except (aiohttp.ClientError, asyncio.TimeoutError):
+                    except (aiohttp.ClientError, asyncio.TimeoutError, UnidentifiedImageError, OSError, ValueError, SyntaxError, Image.DecompressionBombError):
                         continue
                 continue
             else:
                 for post, url in valid:
                     try:
                         with io.BytesIO() as buffer:
-                            async with bot.session.get(url) as response:
+                            async with bot.session.get(url, allow_redirects=False, timeout=aiohttp.ClientTimeout(total=25)) as response:
                                 if response.status != 200:
                                     continue
                                 oversized = False
@@ -847,7 +982,7 @@ async def search_image(interaction, rating, tag1, tag2=None, clean=False, rated_
                             )
                             embed.add_field(
                                 name="Website",
-                                value=f"[Danbooru](https://danbooru.donmai.us/posts/{post['id']})",
+                                value=f"[{source.capitalize()}]({post_page_url(post, source)})",
                                 inline=True
                             )
                             await interaction.followup.send(embed=embed, file=discord.File(buffer, filename=filename))
@@ -857,11 +992,11 @@ async def search_image(interaction, rating, tag1, tag2=None, clean=False, rated_
                 continue
         await error('No suitable image found after 3 searches.' if clean else 'No matching medium or large image found after 3 searches.')
     except (aiohttp.ClientError, asyncio.TimeoutError):
-        await error('Could not connect to Danbooru.')
+        await error(f'Could not connect to {source.capitalize()}.')
     except discord.HTTPException:
         await error('Discord could not upload the image.')
-    except ValueError:
-        await error('Invalid response from Danbooru.')
+    except (ValueError, TypeError, KeyError):
+        await error(f'Invalid response from {source.capitalize()}.')
 
 @bot.tree.command(name='image', description='Retrieve a random Danbooru image.', guild=guild)
 @app_commands.describe(tag1='First search tag', tag2='Second search tag (optional)')
@@ -910,4 +1045,5 @@ async def command_error(interaction, error):
     else:
         await interaction.response.send_message(message, ephemeral=True)
 
-bot.run(TOKEN)
+configure_safe_logging()
+bot.run(TOKEN, log_handler=None)
