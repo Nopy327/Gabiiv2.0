@@ -27,6 +27,8 @@ ENABLED = bool(API_KEY and CHANNEL_IDS)
 
 MIN_MESSAGES = 20
 HISTORY_LIMIT = 40
+TEXT_ONLY_CHANCE = 0.20
+EMOJI_ONLY_CHANCE = 0.15  # Only when a standalone reaction is appropriate.
 MAX_REQUESTS_PER_DAY = 500
 EMOJI_IDS = {
     mood: os.getenv(f"GABII_EMOJI_{mood.upper()}_ID", "").strip()
@@ -96,6 +98,30 @@ def clear_bot_insult(text, bot_id, addressed=False):
     ))
 
 
+def choose_reply_format(text, mood, emoji, force_sorrow=False):
+    if force_sorrow:
+        text = ""
+    # Text is mandatory by default, even if the model returned just a marker.
+    if not text and mood in ("spaghetti", "sorrow", "heart"):
+        text = random.choice({
+            "spaghetti": ("hm", "mm", "eh?", "huh?"),
+            "sorrow": ("ow", "rude", "hey now", "alright then"),
+            "heart": ("aw thanks", "heyy", "thats sweet"),
+        }[mood])
+    # Draw once: 20% text only, 15% emoji only, 65% both.
+    # Unsuitable or unavailable emojis never replace a meaningful text reply.
+    if not emoji:
+        return text, None
+    roll = random.random()
+    if roll < TEXT_ONLY_CHANCE:
+        return text, None
+    if roll < TEXT_ONLY_CHANCE + EMOJI_ONLY_CHANCE:
+        if mood in ("spaghetti", "sorrow"):
+            return "", emoji
+        # Friendly hearts accompany text; do not force a wordless heart.
+    return text, emoji
+
+
 def server_emoji(guild, mood):
     if guild is None or mood not in EMOJI_IDS:
         return None
@@ -134,12 +160,11 @@ class GabiiAI:
     async def send(self, message, text, text_limit=1800, force_sorrow=False):
         text, mood = split_ai_reply(text)
         if force_sorrow:
-            text, mood = "", "sorrow"
+            mood = "sorrow"
         emoji = "💛" if mood == "heart" else server_emoji(message.guild, mood)
         if mood in EMOJI_IDS and not emoji:
             print(f"Gabii emoji unavailable: {mood}; check ID and permissions", flush=True)
-            if not text:
-                text = "ow" if mood == "sorrow" else "hm"
+        text, emoji = choose_reply_format(text, mood, emoji, force_sorrow)
         if not text and not emoji:
             return
         if not self.claim(self.reply_attempts, message.id):
@@ -338,26 +363,24 @@ class GabiiAI:
         instructions += (
             "Choose one mood based on the actual message being answered, including the referenced message. "
             "Never reply to insults directed at Gabii with affection, a heart, gratitude, or reassurance. "
-            "For every insult, dismissive mockery, rude provocation or obnoxious behavior directed at Gabii, choose sorrow, not none, heart or spaghetti. Often output only the sorrow marker; otherwise use a short dry fragment like ow or rude. Do not treat harmless disagreement as an insult. "
-            "Do not act genuinely distressed or guilt-trip users. For neutral chat use spaghetti as a blank stare, "
-            "sleepy reaction or wordless acknowledgment. Both sorrow and spaghetti may be the entire reply; "
-            "do not add filler text merely to accompany them. Frequently use spaghetti alone for mundane small talk or a blank reaction. "
+            "For insults, dismissive mockery or rude provocation directed at Gabii, choose sorrow, not heart or spaghetti. Write a short dry reaction; do not treat harmless disagreement as an insult. "
+            "Do not act genuinely distressed or guilt-trip users. For neutral chat, select spaghetti only if it adds to a natural reaction. Normal text-only replies are welcome. "
+            "Always write a meaningful text response before the mood marker. The application occasionally chooses to send an eligible emoji alone; never make that decision yourself. "
             "Heart is a single ordinary yellow heart for clearly friendly platonic affection, never an insult. "
             "Use none when no emoji fits, especially for technical or serious replies. "
             "Do not output emoji characters or custom emoji syntax in reply text. The bot will send the chosen "
             "emoji separately. Output the text, then a final line exactly one of EMOJI: heart, EMOJI: spaghetti, "
-            "EMOJI: sorrow, EMOJI: none. For a wordless reaction output ONLY the marker, e.g. EMOJI: sorrow. "
-            "For SKIP output only SKIP. The marker is parsed by the bot. Examples: i hate you gabii -> EMOJI: sorrow; "
-            "a casual neutral statement -> EMOJI: spaghetti when a wordless reaction fits. "
+            "EMOJI: sorrow, EMOJI: none. Never output only a mood marker. "
+            "For SKIP output only SKIP. The marker is parsed by the bot. Choose the appropriate mood for ordinary casual replies; use none if an emoji would be inappropriate. The application decides the reply format. "
         )
         if direct:
             instructions += (
                 "Answer the actual question using the referenced message if available. "
-                "Usually send a very short informal line or an emoji marker alone when appropriate. If you cannot answer, say so briefly."
+                "Usually send a very short informal line. If you cannot answer, say so briefly."
             )
         else:
             instructions += (
-                "React naturally to the selected message in 2 to 12 words or with an emoji marker alone. "
+                "React naturally to the selected message in 2 to 12 words. "
                 "If a reply would be inappropriate, output only SKIP. Do not send links."
             )
         async with bot.session.post(
@@ -531,9 +554,9 @@ AI (sleepy Komachi personality):
 - AI automatically reads up to 40 recent messages from the current
   channel when replying, including speaker names. No separate database
   or permanent user profiles. Older messages fall out of context.
-- Gabii may send one yellow heart, spaghetti or sorrow emoji separately.
-- Clear insults aimed at Gabii can trigger a sorrow reaction immediately.
-  Spaghetti and sorrow can be standalone replies.
+- Eligible replies: 20% text only, 15% emoji only, 65% text and separate emoji.
+- Unsuitable or unavailable emojis fall back to text; hearts accompany text.
+- Clear insults select sorrow, subject to the same reply-format probabilities.
 - Recent chat text and selected images are sent to the AI provider.'''
 
 class GabiiBot(discord.Client):
