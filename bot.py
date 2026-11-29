@@ -517,14 +517,11 @@ DANBOORU_USER_ID = os.environ['DANBOORU_USER_ID']
 AUTOCOMPLETE_KEY = os.environ['DANBOORU_AUTOCOMPLETE_KEY']
 API_URL = 'https://danbooru.donmai.us/posts.json'
 AUTOCOMPLETE_URL = 'https://danbooru.donmai.us/autocomplete.json'
-RULE34_USER_ID = os.getenv('RULE34_USER_ID', '').strip()
-RULE34_API_KEY = os.getenv('RULE34_API_KEY', '').strip()
-RULE34_API_URL = 'https://api.rule34.xxx/index.php'
 RATINGS = {'general': 'g', 'sensitive': 's', 'questionable': 'q', 'explicit': 'e'}
 
 
 def credential_strings():
-    values = {API_KEY, TOKEN, DANBOORU_API_KEY, AUTOCOMPLETE_KEY, RULE34_API_KEY}
+    values = {API_KEY, TOKEN, DANBOORU_API_KEY, AUTOCOMPLETE_KEY}
     for key in (DANBOORU_API_KEY, AUTOCOMPLETE_KEY):
         if key:
             values.add(base64.b64encode(f'{DANBOORU_USERNAME}:{key}'.encode()).decode())
@@ -567,7 +564,7 @@ def configure_safe_logging():
 
 
 # Media requests never carry credentials and must not follow redirects.
-def allowed_media_url(url, source):
+def allowed_media_url(url):
     try:
         if not isinstance(url, str) or redact_secrets(url) != url:
             return False
@@ -575,11 +572,7 @@ def allowed_media_url(url, source):
         if (p.scheme != 'https' or p.port not in (None, 443) or
                 p.username is not None or p.password is not None or not p.hostname):
             return False
-        if source == 'danbooru':
-            return p.hostname == 'cdn.donmai.us'
-        if source == 'rule34':
-            return p.hostname == 'rule34.xxx' or p.hostname.endswith('.rule34.xxx')
-        return False
+        return p.hostname == 'cdn.donmai.us'
     except (TypeError, ValueError):
         return False
 
@@ -662,8 +655,7 @@ HELP_TEXT = '''options:
 6. use autocomplete to find matching tags
 7. any = general/sensitive images; general-rated videos only
 8. video or animated tags can return MP4/WebM with original audio
-9. Rated commands take site, rating, tag1 and optional tag2.
-   Rule34 supports general-rated media only; any also selects general there.
+9. Rated commands take rating, tag1 and optional tag2. All media searches use Danbooru.
 
 example:
 
@@ -716,8 +708,6 @@ class GabiiBot(discord.Client):
 
     async def on_ready(self):
         print(redact_secrets(f'Online: {self.user}; AI enabled: {ENABLED}'), flush=True)
-        if bool(RULE34_USER_ID) != bool(RULE34_API_KEY):
-            print('Rule34 source disabled: configure both RULE34_USER_ID and RULE34_API_KEY.', flush=True)
 
     async def on_message(self, message):
         await self.ai.on_message(self, message)
@@ -747,43 +737,12 @@ def get_author(post):
     artists = [a.replace('_', ' ') for a in post.get('tag_string_artist', '').split() if a not in {'artist_request', 'unknown_artist', 'anonymous_artist'}]
     return discord.utils.escape_markdown(redact_secrets(', '.join(artists)))[:1800] if artists else 'Unknown'
 
-def normalize_rule34_post(post):
-    if not isinstance(post, dict):
-        return None
-    post_id = post.get('id')
-    if not str(post_id).isdigit():
-        return None
-    image = post.get('image')
-    url = post.get('file_url')
-    if not isinstance(url, str) or not url.startswith('https://'):
-        return None
-    parsed_url = urlsplit(url)
-    if (parsed_url.port not in (None, 443) or parsed_url.username or parsed_url.password
-            or (parsed_url.hostname != 'rule34.xxx' and
-                not (parsed_url.hostname or '').endswith('.rule34.xxx'))):
-        return None
-    ext = os.path.splitext(image)[1].lstrip('.').lower() if isinstance(image, str) else ''
-    if not ext:
-        ext = os.path.splitext(urlsplit(url).path)[1].lstrip('.').lower()
-    rating = {'safe': 'g', 'questionable': 'q', 'explicit': 'e'}.get(post.get('rating'))
-    return {
-        **post,
-        'file_url': url,
-        'file_ext': ext,
-        'image_width': post.get('width'),
-        'image_height': post.get('height'),
-        'rating': rating,
-        'is_deleted': post.get('status') not in (None, 'active'),
-    }
-
-def post_page_url(post, source):
-    if source == 'rule34':
-        return f"https://rule34.xxx/index.php?page=post&s=view&id={post['id']}"
+def post_page_url(post):
     return f"https://danbooru.donmai.us/posts/{post['id']}"
 
-def log_redirect(response, source='Danbooru'):
-    # A redirect URL can contain secrets even in the path; never log it.
-    print(f'{source} redirect: HTTP {response.status}; blocked', flush=True)
+def log_redirect(response):
+    # Never log redirect destinations, which can contain credentials.
+    print(f'Danbooru redirect: HTTP {response.status}; blocked', flush=True)
 
 async def fetch_suggestions(term):
     await rate_limit()
@@ -844,7 +803,6 @@ async def help_command(interaction: discord.Interaction):
 
 async def search_image(
     interaction, rating, tag1, tag2=None, clean=False, rated_command=False,
-    source='danbooru', tag3=None, tag4=None,
 ):
     global active_media_searches
     if interaction.guild_id != GUILD_ID:
@@ -865,7 +823,7 @@ async def search_image(
     active_media_searches += 1
     try:
         await _search_image(
-            interaction, rating, tag1, tag2, clean, rated_command, source, tag3, tag4,
+            interaction, rating, tag1, tag2, clean, rated_command,
         )
     finally:
         active_media_searches -= 1
@@ -873,29 +831,19 @@ async def search_image(
 
 async def _search_image(
     interaction, rating, tag1, tag2=None, clean=False, rated_command=False,
-    source='danbooru', tag3=None, tag4=None,
 ):
-    raw_tags = [tag for tag in (tag1, tag2, tag3, tag4) if tag]
+    raw_tags = [tag for tag in (tag1, tag2) if tag]
     tags = list(dict.fromkeys(tag.lower().strip() for tag in raw_tags))
     async def error(message):
         if interaction.response.is_done():
             await interaction.followup.send(message, ephemeral=True)
         else:
             await interaction.response.send_message(message, ephemeral=True)
-    if source not in {'danbooru', 'rule34'}:
-        await error('Invalid image site.')
-        return
-    if source == 'rule34' and not (RULE34_USER_ID and RULE34_API_KEY):
-        await error('Rule34 is not configured.')
-        return
     if not tags or any(redact_secrets(tag) != tag for tag in raw_tags) or not all(valid_tag(tag) for tag in tags):
         await error('Invalid search tags.')
         return
-    if source == 'danbooru' and rating not in RATINGS and rating != 'any':
+    if rating not in RATINGS and rating != 'any':
         await error('Invalid rating.')
-        return
-    if source == 'rule34' and rating not in {'general', 'any'}:
-        await error('This source supports general-rated media only.')
         return
     if not interaction.guild or interaction.guild.id != GUILD_ID:
         await error('Image commands are only available in the configured server.')
@@ -910,7 +858,7 @@ async def _search_image(
     wants_video = any(t in {'video', 'sound', 'mp4', 'webm'} for t in tags)
     wants_animation = wants_video or 'animated' in tags
     tags = list(dict.fromkeys('video' if t in {'mp4', 'webm'} else t for t in tags))
-    if source == 'danbooru' and wants_video and rating not in {'general', 'any'}:
+    if wants_video and rating not in {'general', 'any'}:
         await error('Video attachments are supported for general-rated media only.')
         return
     await interaction.response.defer(thinking=True)
@@ -919,61 +867,41 @@ async def _search_image(
     attempts = 3
     try:
         for attempt in range(attempts):
-            if source == 'rule34':
-                search_rating = 'general'
-            elif rating == 'any':
+            if rating == 'any':
                 search_rating = 'general' if wants_animation or attempt % 2 == 0 else 'sensitive'
             else:
                 search_rating = rating
-            if source == 'rule34':
-                params = {
-                    'page': 'dapi', 's': 'post', 'q': 'index', 'json': 1, 'limit': 5,
-                    'tags': ' '.join(['rating:safe', *tags, 'order:random']),
-                    'user_id': RULE34_USER_ID, 'api_key': RULE34_API_KEY,
-                }
-                api_url = RULE34_API_URL
-                request_headers = {}
-            else:
-                params = {'tags': ' '.join([f"rating:{search_rating}", *tags, 'random:5']), 'limit': 5}
-                api_url = API_URL
-                request_headers = auth_headers
+            params = {'tags': ' '.join([f"rating:{search_rating}", *tags, 'random:5']), 'limit': 5}
             await rate_limit()
-            async with bot.session.get(api_url, params=params, headers=request_headers, allow_redirects=False) as response:
+            async with bot.session.get(API_URL, params=params, headers=auth_headers, allow_redirects=False) as response:
                 if 300 <= response.status < 400:
-                    log_redirect(response, source.capitalize())
-                    await error(f'{source.capitalize()} redirected the request.')
+                    log_redirect(response)
+                    await error(f'Danbooru redirected the request.')
                     return
                 if response.status != 200:
                     errors = {403: 'Danbooru denied access.', 401: 'Invalid Danbooru credentials.', 429: 'Rate limit reached. Try again later.'}
-                    if source == 'rule34':
-                        errors = {403: 'Rule34 denied access.', 401: 'Invalid Rule34 credentials.', 429: 'Rule34 rate limit reached. Try again later.'}
-                    await error(errors.get(response.status, f'{source.capitalize()} error: {response.status}'))
+                    await error(errors.get(response.status, f'Danbooru error: {response.status}'))
                     return
-                posts = await bounded_json(response, empty_list=(source == 'rule34'))
+                posts = await bounded_json(response)
             response_type = type(posts).__name__
             posts, problem = classify_json_response(posts)
             if problem:
-                print(f'{source.capitalize()} API response: {response_type}; {problem}', flush=True)
+                print(f'Danbooru API response: {response_type}; {problem}', flush=True)
                 explanation = {
                     'credentials': 'reported an authentication problem. Check credentials in Railway.',
                     'rate_limit': 'reported a rate limit. Try again later.',
                     'invalid': 'returned an unsupported response format.',
                 }[problem]
-                await error(f'{source.capitalize()} {explanation}')
+                await error(f'Danbooru {explanation}')
                 return
-            if source == 'rule34':
-                posts = [normalized for post in posts if (normalized := normalize_rule34_post(post))]
             valid = []
             max_size = min(getattr(interaction.guild, 'filesize_limit', 10 * 1024 * 1024), 10 * 1024 * 1024)
             for post in posts:
-                if isinstance(post, dict) and (source, str(post.get('id'))) in seen_ids:
+                if isinstance(post, dict) and str(post.get('id')) in seen_ids:
                     continue
                 if not isinstance(post, dict) or post.get('is_deleted') or post.get('is_banned'):
                     continue
-                if source == 'rule34':
-                    if post.get('rating') != 'g':
-                        continue
-                elif post.get('rating') != RATINGS[search_rating]:
+                if post.get('rating') != RATINGS[search_rating]:
                     continue
                 if (not str(post.get('id', '')).isascii() or not str(post.get('id', '')).isdigit()
                         or len(str(post.get('id', ''))) > 24 or redact_secrets(post.get('id', '')) != str(post.get('id', ''))):
@@ -981,7 +909,7 @@ async def _search_image(
                 ext = post.get('file_ext')
                 is_video = ext in {'mp4', 'webm'}
                 if is_video:
-                    if not wants_animation or (source == 'danbooru' and search_rating != 'general'):
+                    if not wants_animation or search_rating != 'general':
                         continue
                     size = post.get('file_size')
                     if not isinstance(size, int) or not 0 < size <= max_size:
@@ -997,9 +925,9 @@ async def _search_image(
                     if (post.get('image_width') or 0) < 600 or (post.get('image_height') or 0) < 400:
                         continue
                 url = post.get('file_url')
-                if isinstance(url, str) and allowed_media_url(url, source):
+                if isinstance(url, str) and allowed_media_url(url):
                     valid.append((post, url))
-                    seen_ids.add((source, str(post.get('id'))))
+                    seen_ids.add(str(post.get('id')))
             if not valid:
                 continue
             random.shuffle(valid)
@@ -1009,7 +937,7 @@ async def _search_image(
                 if ext not in {'mp4', 'webm'}:
                     continue
                 try:
-                    if not allowed_media_url(url, source):
+                    if not allowed_media_url(url):
                         continue
                     with io.BytesIO() as buffer:
                         async with bot.session.get(url, allow_redirects=False,
@@ -1036,7 +964,7 @@ async def _search_image(
                                     )
                                     caption += (
                                         f"\nScore: {safe_score(post)} · {rating_label}"
-                                        f"\n<{post_page_url(post, source)}>"
+                                        f"\n<{post_page_url(post)}>"
                                     )
                                 await interaction.followup.send(content=caption[:2000],
                                     file=discord.File(buffer, filename=f"gabii-{post['id']}.{ext}"),
@@ -1113,7 +1041,7 @@ async def _search_image(
                             )
                             embed.add_field(
                                 name="Website",
-                                value=f"[{source.capitalize()}]({post_page_url(post, source)})",
+                                value=f"[Danbooru]({post_page_url(post)})",
                                 inline=True
                             )
                             await interaction.followup.send(embed=embed, file=discord.File(buffer, filename=filename))
@@ -1123,11 +1051,11 @@ async def _search_image(
                 continue
         await error('No suitable image found after 3 searches.' if clean else 'No matching medium or large image found after 3 searches.')
     except (aiohttp.ClientError, asyncio.TimeoutError):
-        await error(f'Could not connect to {source.capitalize()}.')
+        await error(f'Could not connect to Danbooru.')
     except discord.HTTPException:
         await error('Discord could not upload the image.')
     except (ValueError, TypeError, KeyError):
-        await error(f'Invalid response from {source.capitalize()}.')
+        await error(f'Invalid response from Danbooru.')
 
 @bot.tree.command(name='image', description='Retrieve a random Danbooru image.', guild=guild)
 @app_commands.describe(tag1='First search tag', tag2='Second search tag (optional)')
@@ -1143,21 +1071,21 @@ async def image(interaction: discord.Interaction, tag1: str, tag2: str | None = 
 async def cleanimage(interaction: discord.Interaction, tag1: str, tag2: str | None = None):
     await search_image(interaction, 'general', tag1, tag2, clean=True)
 
-@bot.tree.command(name='ratedimage', description='Retrieve media from the selected site.', guild=guild, nsfw=True)
-@app_commands.describe(site='Media source', rating='Image rating', tag1='First search tag', tag2='Second search tag (optional)')
-@app_commands.choices(site=[app_commands.Choice(name='Danbooru', value='danbooru'), app_commands.Choice(name='Rule34 (general only)', value='rule34')], rating=[app_commands.Choice(name=label.capitalize(), value=label) for label in RATINGS] + [app_commands.Choice(name='Any (general/sensitive)', value='any')])
+@bot.tree.command(name='ratedimage', description='Retrieve media from Danbooru.', guild=guild, nsfw=True)
+@app_commands.describe(rating='Image rating', tag1='First search tag', tag2='Second search tag (optional)')
+@app_commands.choices(rating=[app_commands.Choice(name=label.capitalize(), value=label) for label in RATINGS] + [app_commands.Choice(name='Any (general/sensitive)', value='any')])
 @app_commands.autocomplete(tag1=tag_autocomplete, tag2=tag_autocomplete)
 @app_commands.checks.cooldown(1, 5.0, key=lambda i: i.user.id)
-async def ratedimage(interaction: discord.Interaction, site: app_commands.Choice[str], rating: app_commands.Choice[str], tag1: str, tag2: str | None = None):
-    await search_image(interaction, rating.value, tag1, tag2, clean=False, rated_command=True, source=site.value)
+async def ratedimage(interaction: discord.Interaction, rating: app_commands.Choice[str], tag1: str, tag2: str | None = None):
+    await search_image(interaction, rating.value, tag1, tag2, clean=False, rated_command=True)
 
 @bot.tree.command(name='cleanratedimage', description='Send the original image with artist credit.', guild=guild, nsfw=True)
-@app_commands.describe(site='Media source', rating='Image rating', tag1='First search tag', tag2='Second search tag (optional)')
-@app_commands.choices(site=[app_commands.Choice(name='Danbooru', value='danbooru'), app_commands.Choice(name='Rule34 (general only)', value='rule34')], rating=[app_commands.Choice(name=label.capitalize(), value=label) for label in RATINGS] + [app_commands.Choice(name='Any (general/sensitive)', value='any')])
+@app_commands.describe(rating='Image rating', tag1='First search tag', tag2='Second search tag (optional)')
+@app_commands.choices(rating=[app_commands.Choice(name=label.capitalize(), value=label) for label in RATINGS] + [app_commands.Choice(name='Any (general/sensitive)', value='any')])
 @app_commands.autocomplete(tag1=tag_autocomplete, tag2=tag_autocomplete)
 @app_commands.checks.cooldown(1, 5.0, key=lambda i: i.user.id)
-async def cleanratedimage(interaction: discord.Interaction, site: app_commands.Choice[str], rating: app_commands.Choice[str], tag1: str, tag2: str | None = None):
-    await search_image(interaction, rating.value, tag1, tag2, clean=True, rated_command=True, source=site.value)
+async def cleanratedimage(interaction: discord.Interaction, rating: app_commands.Choice[str], tag1: str, tag2: str | None = None):
+    await search_image(interaction, rating.value, tag1, tag2, clean=True, rated_command=True)
 
 @bot.tree.error
 async def command_error(interaction, error):
