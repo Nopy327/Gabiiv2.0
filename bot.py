@@ -702,7 +702,7 @@ HELP_TEXT = '''/image — general images.
 /cleanimage — images without details.
 /ratedimage and /cleanratedimage — age-restricted channels only.
 Tag1 required, tag2 optional. Use autocomplete.
-Add video or animated for videos. Oversized supported videos are compressed when possible.
+Add video or animated for videos. Rated commands can return explicit-rated videos in age-restricted channels. Oversized supported videos are compressed when possible.
 
 AI: Ping @Gabii or reply with a ping. Automatic replies every 20 eligible messages in configured channels. Reads 40 recent messages and up to two images. Shared limit: 500 requests daily. Chat and images go to the AI provider.'''
 
@@ -848,7 +848,7 @@ async def search_image(
         active_media_searches -= 1
 
 
-# Bounded, local compression of non-explicit videos only.
+# Bounded, local compression of rating-filtered videos.
 MAX_COMPRESSION_INPUT = 128 * 1024 * 1024
 MAX_COMPRESSION_DURATION = 600
 compression_slots = asyncio.Semaphore(1)
@@ -940,7 +940,7 @@ async def compress_local_video(source, ext, output, limit):
 
 
 async def send_compressed_video(interaction, post, limit, clean):
-    if post.get('rating') not in NON_EXPLICIT_RATINGS:
+    if post.get('rating') not in RATINGS.values():
         print('Gabii compression skipped: unsupported rating', flush=True)
         return False
     if not shutil.which('ffmpeg') or not shutil.which('ffprobe'):
@@ -1029,9 +1029,6 @@ async def _search_image(
     wants_video = any(t in {'video', 'sound', 'mp4', 'webm'} for t in tags)
     wants_animation = wants_video or 'animated' in tags
     tags = list(dict.fromkeys('video' if t in {'mp4', 'webm'} else t for t in tags))
-    if wants_video and rating not in {'general', 'sensitive', 'questionable', 'any'}:
-        await error('Video attachments are supported for non-explicit media only.')
-        return
     await interaction.response.defer(thinking=True)
     auth_headers = basic_auth_headers(DANBOORU_USERNAME, DANBOORU_API_KEY)
     seen_ids = set()
@@ -1084,7 +1081,7 @@ async def _search_image(
                 ext = post.get('file_ext')
                 is_video = ext in {'mp4', 'webm'}
                 if is_video:
-                    if not wants_animation or post.get('rating') not in NON_EXPLICIT_RATINGS:
+                    if not wants_animation:
                         continue
                     # No minimum resolution or byte size for videos.
                     # Missing size metadata is allowed; the download is bounded.
@@ -1235,7 +1232,7 @@ async def _search_image(
                         continue
                 continue
         if oversized_video is not None:
-            # Only previously validated non-explicit posts reach this fallback.
+            # Only posts matching the selected rating filter reach this fallback.
             if await send_compressed_video(interaction, oversized_video, video_max_size, clean):
                 return
             await interaction.followup.send(
@@ -1244,9 +1241,9 @@ async def _search_image(
             )
             return
         if wants_video:
-            await error('No suitable non-explicit video found after 3 searches.')
+            await error('No suitable video matching that rating found after 3 searches.')
         elif wants_animation:
-            await error('No suitable animation or non-explicit video found after 3 searches.')
+            await error('No suitable animation or video matching that rating found after 3 searches.')
         else:
             await error('No suitable image found after 3 searches.' if clean else 'No matching medium or large image found after 3 searches.')
     except (aiohttp.ClientError, asyncio.TimeoutError):
