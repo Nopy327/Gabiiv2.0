@@ -660,7 +660,7 @@ HELP_TEXT = '''options:
 6. use autocomplete to find matching tags
 7. any (excluding explicit) = general/sensitive/questionable media
 8. video or animated can return non-explicit MP4/WebM with original audio;
-   oversized general videos are compressed when possible; otherwise a source link
+   oversized non-explicit videos are compressed when possible; otherwise a source link
 9. Rated commands take rating, tag1 and optional tag2. All media searches use Danbooru.
 
 example:
@@ -835,9 +835,9 @@ async def search_image(
         active_media_searches -= 1
 
 
-# Bounded, local compression of general-rated videos only.
-MAX_COMPRESSION_INPUT = 64 * 1024 * 1024
-MAX_COMPRESSION_DURATION = 300
+# Bounded, local compression of non-explicit videos only.
+MAX_COMPRESSION_INPUT = 128 * 1024 * 1024
+MAX_COMPRESSION_DURATION = 600
 compression_slots = asyncio.Semaphore(1)
 
 
@@ -864,6 +864,7 @@ async def run_media_tool(executable, args, timeout, cwd, capture=False):
         await process.wait()
         raise
     if process.returncode != 0:
+        print(f'Gabii video tool failed: {executable}, exit {process.returncode}', flush=True)
         return None
     return stdout if capture else True
 
@@ -916,7 +917,7 @@ async def compress_local_video(source, ext, output, limit):
         ]
         args += ['-c:a', 'aac', '-b:a', f'{audio_kbps}k', '-ac', '2'] if has_audio else ['-an']
         args += ['-t', str(duration + 0.1), '-fs', str(limit * 2), '-movflags', '+faststart', str(output)]
-        ok = await run_media_tool('ffmpeg', args, 55, source.parent)
+        ok = await run_media_tool('ffmpeg', args, 110, source.parent)
         if not ok or not output.is_file() or not 0 < output.stat().st_size <= limit:
             continue
         result = await probe_video(output, 'mov')
@@ -926,16 +927,22 @@ async def compress_local_video(source, ext, output, limit):
 
 
 async def send_compressed_video(interaction, post, limit, clean):
-    if post.get('rating') != 'g' or not shutil.which('ffmpeg') or not shutil.which('ffprobe'):
+    if post.get('rating') not in NON_EXPLICIT_RATINGS:
+        print('Gabii compression skipped: unsupported rating', flush=True)
+        return False
+    if not shutil.which('ffmpeg') or not shutil.which('ffprobe'):
+        print('Gabii compression skipped: FFmpeg or FFprobe unavailable', flush=True)
         return False
     url, ext = post.get('file_url'), post.get('file_ext')
     if not allowed_media_url(url) or ext not in {'mp4', 'webm'}:
         return False
     size = post.get('file_size')
     if isinstance(size, int) and size > MAX_COMPRESSION_INPUT:
+        print('Gabii compression skipped: source exceeds 128 MiB', flush=True)
         return False
     # One encode at a time; don't queue expensive work.
     if compression_slots.locked():
+        print('Gabii compression skipped: encoder busy', flush=True)
         return False
     async with compression_slots:
         try:
@@ -945,14 +952,17 @@ async def send_compressed_video(interaction, post, limit, clean):
                 async with bot.session.get(url, allow_redirects=False,
                         timeout=aiohttp.ClientTimeout(total=40)) as response:
                     if response.status != 200:
+                        print(f'Gabii compression download failed: HTTP {response.status}', flush=True)
                         return False
                     if response.content_length is not None and response.content_length > MAX_COMPRESSION_INPUT:
+                        print('Gabii compression skipped: source exceeds 128 MiB', flush=True)
                         return False
                     count = 0
                     with source.open('wb') as file:
                         async for chunk in response.content.iter_chunked(65536):
                             count += len(chunk)
                             if count > MAX_COMPRESSION_INPUT:
+                                print('Gabii compression stopped: source exceeds 128 MiB', flush=True)
                                 return False
                             file.write(chunk)
                 with source.open('rb') as file:
@@ -961,17 +971,19 @@ async def send_compressed_video(interaction, post, limit, clean):
                         (ext == 'webm' and header.startswith(b'\x1a\x45\xdf\xa3'))):
                     return False
                 if not await compress_local_video(source, ext, output, limit):
+                    print('Gabii compression failed: unsupported video or output cannot fit the upload limit', flush=True)
                     return False
                 caption = f'Author: {get_author(post)}'
                 if not clean:
-                    caption += f"\nScore: {safe_score(post)} · General · Compressed\n<https://safebooru.donmai.us/posts/{post['id']}>"
+                    rating_label = next(name.capitalize() for name, value in RATINGS.items() if value == post['rating'])
+                    caption += f"\nScore: {safe_score(post)} · {rating_label} · Compressed\n<{post_page_url(post)}>"
                 await interaction.followup.send(content=caption[:2000],
                     file=discord.File(str(output), filename=f"gabii-{post['id']}.mp4"),
                     allowed_mentions=discord.AllowedMentions.none())
                 return True
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError,
-                TypeError, KeyError, discord.HTTPException):
-            print('Gabii video compression unavailable or failed', flush=True)
+                TypeError, KeyError, discord.HTTPException) as exc:
+            print(f'Gabii video compression failed: {type(exc).__name__}', flush=True)
             return False
 
 
@@ -1214,7 +1226,7 @@ async def _search_image(
             if await send_compressed_video(interaction, oversized_video, video_max_size, clean):
                 return
             await interaction.followup.send(
-                content=f"Video exceeds the upload limit. <{post_page_url(oversized_video)}>",
+                content=f"<{post_page_url(oversized_video)}>",
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
