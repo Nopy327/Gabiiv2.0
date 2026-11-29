@@ -650,48 +650,13 @@ media_last_request = OrderedDict()
 api_lock = asyncio.Lock()
 last_request = 0.0
 
-HELP_TEXT = '''options:
+HELP_TEXT = '''/image — general images.
+/cleanimage — images without details.
+/ratedimage and /cleanratedimage — age-restricted channels only.
+Tag1 required, tag2 optional. Use autocomplete.
+Add video or animated for videos. Oversized supported videos are compressed when possible.
 
-1. rating: required only for /ratedimage and /cleanratedimage
-2. tag1: required
-3. tag2: optional
-4. /image and /cleanimage: general rating, all server channels
-5. /ratedimage and /cleanratedimage: age-restricted channels only
-6. use autocomplete to find matching tags
-7. any (excluding explicit) = general/sensitive/questionable media
-8. video or animated can return non-explicit MP4/WebM with original audio;
-   oversized non-explicit videos are compressed when possible; otherwise a source link
-9. Rated commands take rating, tag1 and optional tag2. All media searches use Danbooru.
-
-example:
-
-/image tag1:touhou tag2:chibi
-
-i will display a random image from that search
-
-/cleanimage will display the full image without details
-
-AI (sleepy Komachi personality):
-- Ping @Gabii followed by a question to ask me directly.
-- Reply to a message and ping @Gabii to ask about that message.
-- You can also ping me in a reply without a question for my thoughts.
-- I react to every 20th eligible chat message in each AI channel.
-  No time interval is required. Bot messages and direct pings do not count.
-- AI works only in the configured AI channels.
-- Message counters and chat history are separate per channel.
-- Direct and automatic AI replies share a 500-request daily limit
-  across all AI channels per running instance (rolling 24 hours).
-  Direct questions do not wait for the message counter.
-- AI can see up to two supported Discord images when pinged or
-  when an image is the 20th eligible message. GIFs: first frame only.
-- Replies can include images from referenced messages.
-- AI automatically reads up to 40 recent messages from the current
-  channel when replying, including speaker names. No separate database
-  or permanent user profiles. Older messages fall out of context.
-- Eligible replies: 20% text only, 15% emoji only, 65% text and separate emoji.
-- Unsuitable or unavailable emojis fall back to text; hearts accompany text.
-- Clear insults select sorrow, subject to the same reply-format probabilities.
-- Recent chat text and selected images are sent to the AI provider.'''
+AI: Ping @Gabii or reply with a ping. Automatic replies every 20 eligible messages in configured channels. Reads 40 recent messages and up to two images. Shared limit: 500 requests daily. Chat and images go to the AI provider.'''
 
 class GabiiBot(discord.Client):
     def __init__(self):
@@ -805,7 +770,7 @@ async def tag_autocomplete(interaction: discord.Interaction, current: str):
 
 @bot.tree.command(name='help', description='Display image search and AI instructions.', guild=guild)
 async def help_command(interaction: discord.Interaction):
-    await interaction.response.send_message(f'```\n{HELP_TEXT.strip()}\n```', ephemeral=True)
+    await interaction.response.send_message(HELP_TEXT.strip(), ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 async def search_image(
     interaction, rating, tag1, tag2=None, clean=False, rated_command=False,
