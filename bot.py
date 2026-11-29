@@ -654,7 +654,8 @@ HELP_TEXT = '''options:
 5. /ratedimage and /cleanratedimage: age-restricted channels only
 6. use autocomplete to find matching tags
 7. any = general/sensitive images; general-rated videos only
-8. video or animated tags can return MP4/WebM with original audio
+8. video or animated can return general-rated MP4/WebM with original audio;
+   oversized videos return a source link
 9. Rated commands take rating, tag1 and optional tag2. All media searches use Danbooru.
 
 example:
@@ -865,6 +866,7 @@ async def _search_image(
     auth_headers = basic_auth_headers(DANBOORU_USERNAME, DANBOORU_API_KEY)
     seen_ids = set()
     attempts = 3
+    oversized_video = None
     try:
         for attempt in range(attempts):
             if rating == 'any':
@@ -895,7 +897,11 @@ async def _search_image(
                 await error(f'Danbooru {explanation}')
                 return
             valid = []
-            max_size = min(getattr(interaction.guild, 'filesize_limit', 10 * 1024 * 1024), 10 * 1024 * 1024)
+            guild_limit = interaction.guild.filesize_limit
+            if not isinstance(guild_limit, int) or guild_limit <= 0:
+                guild_limit = 10 * 1024 * 1024
+            max_size = min(guild_limit, 10 * 1024 * 1024)
+            video_max_size = min(guild_limit, 25 * 1024 * 1024)
             for post in posts:
                 if isinstance(post, dict) and str(post.get('id')) in seen_ids:
                     continue
@@ -911,8 +917,14 @@ async def _search_image(
                 if is_video:
                     if not wants_animation or search_rating != 'general':
                         continue
+                    # No minimum resolution or byte size for videos.
+                    # Missing size metadata is allowed; the download is bounded.
+                    if not allowed_media_url(post.get('file_url')):
+                        continue
                     size = post.get('file_size')
-                    if not isinstance(size, int) or not 0 < size <= max_size:
+                    if isinstance(size, int) and size > video_max_size:
+                        oversized_video = post
+                        seen_ids.add(str(post['id']))
                         continue
                 elif wants_video or ext not in {'jpg', 'jpeg', 'png', 'gif', 'webp'}:
                     continue
@@ -944,8 +956,12 @@ async def _search_image(
                                 timeout=aiohttp.ClientTimeout(total=25)) as response:
                             if response.status != 200:
                                 continue
+                            if response.content_length is not None and response.content_length > video_max_size:
+                                oversized_video = post
+                                continue
                             async for chunk in response.content.iter_chunked(65536):
-                                if buffer.tell() + len(chunk) > max_size:
+                                if buffer.tell() + len(chunk) > video_max_size:
+                                    oversized_video = post
                                     break
                                 buffer.write(chunk)
                             else:
@@ -1049,7 +1065,19 @@ async def _search_image(
                     except (aiohttp.ClientError, asyncio.TimeoutError, UnidentifiedImageError, OSError, ValueError, SyntaxError, Image.DecompressionBombError):
                         continue
                 continue
-        await error('No suitable image found after 3 searches.' if clean else 'No matching medium or large image found after 3 searches.')
+        if oversized_video is not None:
+            # General-rated posts only; use a trusted, credential-free source link.
+            await interaction.followup.send(
+                content=f"Video exceeds the upload limit. <https://safebooru.donmai.us/posts/{oversized_video['id']}>",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        if wants_video:
+            await error('No suitable general-rated video found after 3 searches.')
+        elif wants_animation:
+            await error('No suitable animation or general-rated video found after 3 searches.')
+        else:
+            await error('No suitable image found after 3 searches.' if clean else 'No matching medium or large image found after 3 searches.')
     except (aiohttp.ClientError, asyncio.TimeoutError):
         await error(f'Could not connect to Danbooru.')
     except discord.HTTPException:
