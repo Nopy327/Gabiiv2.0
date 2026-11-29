@@ -518,6 +518,7 @@ AUTOCOMPLETE_KEY = os.environ['DANBOORU_AUTOCOMPLETE_KEY']
 API_URL = 'https://danbooru.donmai.us/posts.json'
 AUTOCOMPLETE_URL = 'https://danbooru.donmai.us/autocomplete.json'
 RATINGS = {'general': 'g', 'sensitive': 's', 'questionable': 'q', 'explicit': 'e'}
+NON_EXPLICIT_RATINGS = frozenset({'g', 's', 'q'})
 
 
 def credential_strings():
@@ -653,8 +654,8 @@ HELP_TEXT = '''options:
 4. /image and /cleanimage: general rating, all server channels
 5. /ratedimage and /cleanratedimage: age-restricted channels only
 6. use autocomplete to find matching tags
-7. any = general/sensitive images; general-rated videos only
-8. video or animated can return general-rated MP4/WebM with original audio;
+7. any (excluding explicit) = general/sensitive/questionable media
+8. video or animated can return non-explicit MP4/WebM with original audio;
    oversized videos return a source link
 9. Rated commands take rating, tag1 and optional tag2. All media searches use Danbooru.
 
@@ -855,12 +856,12 @@ async def _search_image(
     if (rated_command or rating != 'general') and not age_restricted_channel(interaction.channel):
         await error('This command is only available in age-restricted channels.')
         return
-    # 'any' covers general and sensitive still images, never explicit content.
+    # Any excludes explicit and unknown ratings in both query and result validation.
     wants_video = any(t in {'video', 'sound', 'mp4', 'webm'} for t in tags)
     wants_animation = wants_video or 'animated' in tags
     tags = list(dict.fromkeys('video' if t in {'mp4', 'webm'} else t for t in tags))
-    if wants_video and rating not in {'general', 'any'}:
-        await error('Video attachments are supported for general-rated media only.')
+    if wants_video and rating not in {'general', 'sensitive', 'questionable', 'any'}:
+        await error('Video attachments are supported for non-explicit media only.')
         return
     await interaction.response.defer(thinking=True)
     auth_headers = basic_auth_headers(DANBOORU_USERNAME, DANBOORU_API_KEY)
@@ -869,11 +870,10 @@ async def _search_image(
     oversized_video = None
     try:
         for attempt in range(attempts):
-            if rating == 'any':
-                search_rating = 'general' if wants_animation or attempt % 2 == 0 else 'sensitive'
-            else:
-                search_rating = rating
-            params = {'tags': ' '.join([f"rating:{search_rating}", *tags, 'random:5']), 'limit': 5}
+            search_rating = rating
+            rating_filter = '-rating:e' if rating == 'any' else f'rating:{rating}'
+            allowed_ratings = NON_EXPLICIT_RATINGS if rating == 'any' else {RATINGS[rating]}
+            params = {'tags': ' '.join([rating_filter, *tags, 'random:5']), 'limit': 5}
             await rate_limit()
             async with bot.session.get(API_URL, params=params, headers=auth_headers, allow_redirects=False) as response:
                 if 300 <= response.status < 400:
@@ -907,7 +907,7 @@ async def _search_image(
                     continue
                 if not isinstance(post, dict) or post.get('is_deleted') or post.get('is_banned'):
                     continue
-                if post.get('rating') != RATINGS[search_rating]:
+                if post.get('rating') not in allowed_ratings:
                     continue
                 if (not str(post.get('id', '')).isascii() or not str(post.get('id', '')).isdigit()
                         or len(str(post.get('id', ''))) > 24 or redact_secrets(post.get('id', '')) != str(post.get('id', ''))):
@@ -915,7 +915,7 @@ async def _search_image(
                 ext = post.get('file_ext')
                 is_video = ext in {'mp4', 'webm'}
                 if is_video:
-                    if not wants_animation or search_rating != 'general':
+                    if not wants_animation or post.get('rating') not in NON_EXPLICIT_RATINGS:
                         continue
                     # No minimum resolution or byte size for videos.
                     # Missing size metadata is allowed; the download is bounded.
@@ -1066,16 +1066,16 @@ async def _search_image(
                         continue
                 continue
         if oversized_video is not None:
-            # General-rated posts only; use a trusted, credential-free source link.
+            # Only previously validated non-explicit posts reach this fallback.
             await interaction.followup.send(
-                content=f"Video exceeds the upload limit. <https://safebooru.donmai.us/posts/{oversized_video['id']}>",
+                content=f"Video exceeds the upload limit. <{post_page_url(oversized_video)}>",
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return
         if wants_video:
-            await error('No suitable general-rated video found after 3 searches.')
+            await error('No suitable non-explicit video found after 3 searches.')
         elif wants_animation:
-            await error('No suitable animation or general-rated video found after 3 searches.')
+            await error('No suitable animation or non-explicit video found after 3 searches.')
         else:
             await error('No suitable image found after 3 searches.' if clean else 'No matching medium or large image found after 3 searches.')
     except (aiohttp.ClientError, asyncio.TimeoutError):
@@ -1101,7 +1101,7 @@ async def cleanimage(interaction: discord.Interaction, tag1: str, tag2: str | No
 
 @bot.tree.command(name='ratedimage', description='Retrieve media from Danbooru.', guild=guild, nsfw=True)
 @app_commands.describe(rating='Image rating', tag1='First search tag', tag2='Second search tag (optional)')
-@app_commands.choices(rating=[app_commands.Choice(name=label.capitalize(), value=label) for label in RATINGS] + [app_commands.Choice(name='Any (general/sensitive)', value='any')])
+@app_commands.choices(rating=[app_commands.Choice(name=label.capitalize(), value=label) for label in RATINGS] + [app_commands.Choice(name='Any (excluding explicit)', value='any')])
 @app_commands.autocomplete(tag1=tag_autocomplete, tag2=tag_autocomplete)
 @app_commands.checks.cooldown(1, 5.0, key=lambda i: i.user.id)
 async def ratedimage(interaction: discord.Interaction, rating: app_commands.Choice[str], tag1: str, tag2: str | None = None):
@@ -1109,7 +1109,7 @@ async def ratedimage(interaction: discord.Interaction, rating: app_commands.Choi
 
 @bot.tree.command(name='cleanratedimage', description='Send the original image with artist credit.', guild=guild, nsfw=True)
 @app_commands.describe(rating='Image rating', tag1='First search tag', tag2='Second search tag (optional)')
-@app_commands.choices(rating=[app_commands.Choice(name=label.capitalize(), value=label) for label in RATINGS] + [app_commands.Choice(name='Any (general/sensitive)', value='any')])
+@app_commands.choices(rating=[app_commands.Choice(name=label.capitalize(), value=label) for label in RATINGS] + [app_commands.Choice(name='Any (excluding explicit)', value='any')])
 @app_commands.autocomplete(tag1=tag_autocomplete, tag2=tag_autocomplete)
 @app_commands.checks.cooldown(1, 5.0, key=lambda i: i.user.id)
 async def cleanratedimage(interaction: discord.Interaction, rating: app_commands.Choice[str], tag1: str, tag2: str | None = None):
