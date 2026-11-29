@@ -84,7 +84,12 @@ def split_ai_reply(raw):
         mood = "heart"
     text = MOOD_MARKER.sub("", text)
     text = re.sub(r"<a?:[A-Za-z0-9_]+:\d+>", "", text)
-    text = EMOJI_PATTERN.sub("", text).strip(" \n\t`*_")
+    text = EMOJI_PATTERN.sub("", text)
+    # The model may emit an empty, unknown or malformed mood marker.
+    # Never expose standalone metadata or a dangling inline marker in Discord.
+    text = re.sub(r"(?im)^[ \t]*(?:[*_`]{1,3})?emoji[ \t]*(?:[*_`]{1,3})?[ \t]*:[^\r\n]*$", "", text)
+    text = re.sub(r"(?i)(?<![\w])(?:[*_`]{1,3})?emoji[ \t]*(?:[*_`]{1,3})?[ \t]*:[ \t*_`]*$", "", text)
+    text = text.strip(" \n\t`*_")
     if text.upper() == "SKIP":
         return "", "none"
     return text, mood
