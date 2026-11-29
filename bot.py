@@ -4,6 +4,10 @@ import io
 import base64
 import json
 import logging
+import tempfile
+import shutil
+import math
+from pathlib import Path
 from urllib.parse import urlsplit, quote, quote_plus
 import time
 import asyncio
@@ -656,7 +660,7 @@ HELP_TEXT = '''options:
 6. use autocomplete to find matching tags
 7. any (excluding explicit) = general/sensitive/questionable media
 8. video or animated can return non-explicit MP4/WebM with original audio;
-   oversized videos return a source link
+   oversized general videos are compressed when possible; otherwise a source link
 9. Rated commands take rating, tag1 and optional tag2. All media searches use Danbooru.
 
 example:
@@ -829,6 +833,146 @@ async def search_image(
         )
     finally:
         active_media_searches -= 1
+
+
+# Bounded, local compression of general-rated videos only.
+MAX_COMPRESSION_INPUT = 64 * 1024 * 1024
+MAX_COMPRESSION_DURATION = 300
+compression_slots = asyncio.Semaphore(1)
+
+
+async def run_media_tool(executable, args, timeout, cwd, capture=False):
+    binary = shutil.which(executable)
+    if not binary:
+        return None
+    # Never pass API keys or tokens to a media-processing subprocess.
+    env = {'PATH': os.defpath, 'LANG': 'C', 'HOME': str(cwd)}
+    process = await asyncio.create_subprocess_exec(
+        binary, *args, cwd=str(cwd), env=env,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE if capture else asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=timeout)
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+        await process.wait()
+        raise
+    if process.returncode != 0:
+        return None
+    return stdout if capture else True
+
+
+async def probe_video(path, demuxer):
+    raw = await run_media_tool('ffprobe', [
+        '-v', 'error', '-max_alloc', '67108864', '-protocol_whitelist', 'file,pipe',
+        '-f', demuxer, '-show_entries',
+        'format=duration:stream=codec_type,width,height', '-of', 'json', str(path),
+    ], 12, path.parent, capture=True)
+    if not raw or len(raw) > 65536:
+        return None
+    info = json.loads(raw)
+    duration = float(info.get('format', {}).get('duration', 0))
+    streams = info.get('streams', [])
+    videos = [stream for stream in streams if stream.get('codec_type') == 'video']
+    if (not math.isfinite(duration) or not 0 < duration <= MAX_COMPRESSION_DURATION
+            or len(videos) != 1 or len(streams) > 16):
+        return None
+    width, height = videos[0].get('width', 0), videos[0].get('height', 0)
+    if not (0 < width <= 4096 and 0 < height <= 4096 and width * height <= 9_000_000):
+        return None
+    return duration, any(stream.get('codec_type') == 'audio' for stream in streams)
+
+
+async def compress_local_video(source, ext, output, limit):
+    demuxer = 'mov' if ext == 'mp4' else 'matroska'
+    meta = await probe_video(source, demuxer)
+    if not meta:
+        return False
+    duration, has_audio = meta
+    # Leave room for container overhead and bitrate variation.
+    for factor in (0.78, 0.54):
+        total_kbps = int(limit * 8 * factor / duration / 1000)
+        audio_kbps = min(64, max(24, total_kbps // 5)) if has_audio else 0
+        video_kbps = min(1800, total_kbps - audio_kbps)
+        if video_kbps < 55:
+            return False
+        args = [
+            '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+            '-max_alloc', '67108864', '-protocol_whitelist', 'file,pipe',
+            '-threads', '1', '-f', demuxer, '-i', str(source),
+            '-map', '0:v:0', '-map', '0:a:0?', '-sn', '-dn',
+            '-map_metadata', '-1', '-map_chapters', '-1',
+            '-filter_threads', '1', '-vf',
+            "scale=w='min(720,iw)':h='min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,fps=24",
+            '-c:v', 'libx264', '-preset', 'veryfast', '-threads', '1',
+            '-pix_fmt', 'yuv420p', '-b:v', f'{video_kbps}k',
+            '-maxrate', f'{video_kbps}k', '-bufsize', f'{video_kbps * 2}k',
+        ]
+        args += ['-c:a', 'aac', '-b:a', f'{audio_kbps}k', '-ac', '2'] if has_audio else ['-an']
+        args += ['-t', str(duration + 0.1), '-fs', str(limit * 2), '-movflags', '+faststart', str(output)]
+        ok = await run_media_tool('ffmpeg', args, 55, source.parent)
+        if not ok or not output.is_file() or not 0 < output.stat().st_size <= limit:
+            continue
+        result = await probe_video(output, 'mov')
+        if result and abs(result[0] - duration) <= max(0.3, min(1.0, duration * 0.01)) and result[1] == has_audio:
+            return True
+    return False
+
+
+async def send_compressed_video(interaction, post, limit, clean):
+    if post.get('rating') != 'g' or not shutil.which('ffmpeg') or not shutil.which('ffprobe'):
+        return False
+    url, ext = post.get('file_url'), post.get('file_ext')
+    if not allowed_media_url(url) or ext not in {'mp4', 'webm'}:
+        return False
+    size = post.get('file_size')
+    if isinstance(size, int) and size > MAX_COMPRESSION_INPUT:
+        return False
+    # One encode at a time; don't queue expensive work.
+    if compression_slots.locked():
+        return False
+    async with compression_slots:
+        try:
+            with tempfile.TemporaryDirectory(prefix='gabii-video-') as folder:
+                source = Path(folder) / ('input.' + ext)
+                output = Path(folder) / 'compressed.mp4'
+                async with bot.session.get(url, allow_redirects=False,
+                        timeout=aiohttp.ClientTimeout(total=40)) as response:
+                    if response.status != 200:
+                        return False
+                    if response.content_length is not None and response.content_length > MAX_COMPRESSION_INPUT:
+                        return False
+                    count = 0
+                    with source.open('wb') as file:
+                        async for chunk in response.content.iter_chunked(65536):
+                            count += len(chunk)
+                            if count > MAX_COMPRESSION_INPUT:
+                                return False
+                            file.write(chunk)
+                with source.open('rb') as file:
+                    header = file.read(16)
+                if not ((ext == 'mp4' and header[4:8] == b'ftyp') or
+                        (ext == 'webm' and header.startswith(b'\x1a\x45\xdf\xa3'))):
+                    return False
+                if not await compress_local_video(source, ext, output, limit):
+                    return False
+                caption = f'Author: {get_author(post)}'
+                if not clean:
+                    caption += f"\nScore: {safe_score(post)} · General · Compressed\n<https://safebooru.donmai.us/posts/{post['id']}>"
+                await interaction.followup.send(content=caption[:2000],
+                    file=discord.File(str(output), filename=f"gabii-{post['id']}.mp4"),
+                    allowed_mentions=discord.AllowedMentions.none())
+                return True
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError,
+                TypeError, KeyError, discord.HTTPException):
+            print('Gabii video compression unavailable or failed', flush=True)
+            return False
 
 
 async def _search_image(
@@ -1067,6 +1211,8 @@ async def _search_image(
                 continue
         if oversized_video is not None:
             # Only previously validated non-explicit posts reach this fallback.
+            if await send_compressed_video(interaction, oversized_video, video_max_size, clean):
+                return
             await interaction.followup.send(
                 content=f"Video exceeds the upload limit. <{post_page_url(oversized_video)}>",
                 allowed_mentions=discord.AllowedMentions.none(),
