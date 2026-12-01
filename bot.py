@@ -1099,40 +1099,45 @@ async def _search_image(
     seen_ids = set()
     search_key = media_search_key(rating, tags)
     rating_filter = '-rating:e' if rating == 'any' else f'rating:{rating}'
-    try:
-        await rate_limit()
-        async with bot.session.get(
-            COUNT_URL,
-            params={'tags': ' '.join([rating_filter, *tags])},
-            headers=auth_headers,
-            allow_redirects=False,
-        ) as response:
-            if 300 <= response.status < 400:
-                log_redirect(response)
-                await error('Danbooru redirected the request.')
-                return
-            if response.status != 200:
-                errors = {
-                    403: 'Danbooru denied access.',
-                    401: 'Invalid Danbooru credentials.',
-                    429: 'Rate limit reached. Try again later.',
-                }
-                await error(errors.get(response.status, f'Danbooru error: {response.status}'))
-                return
-            count_data = await bounded_json(response)
-        counts = count_data.get('counts') if isinstance(count_data, dict) else None
-        result_count = counts.get('posts') if isinstance(counts, dict) else None
-        if isinstance(result_count, bool) or not isinstance(result_count, int) or result_count < 0:
-            raise ValueError('Invalid post count from Danbooru')
-    except (aiohttp.ClientError, asyncio.TimeoutError):
-        await error('Could not connect to Danbooru.')
-        return
-    except (ValueError, TypeError):
-        await error('Invalid response from Danbooru.')
-        return
+    if rating == "general":
+        auth_headers["User-Agent"] = f"Gabiiv2.0/2.0 (user #{DANBOORU_USER_ID})"
+        history_limit = RECENT_POST_LIMIT
+        attempts = 12
+    else:
+        try:
+            await rate_limit()
+            async with bot.session.get(
+                COUNT_URL,
+                params={'tags': ' '.join([rating_filter, *tags])},
+                headers=auth_headers,
+                allow_redirects=False,
+            ) as response:
+                if 300 <= response.status < 400:
+                    log_redirect(response)
+                    await error('Danbooru redirected the request.')
+                    return
+                if response.status != 200:
+                    errors = {
+                        403: 'Danbooru denied access to the count endpoint (HTTP 403).',
+                        401: 'Invalid Danbooru credentials.',
+                        429: 'Rate limit reached. Try again later.',
+                    }
+                    await error(errors.get(response.status, f'Danbooru error: {response.status}'))
+                    return
+                count_data = await bounded_json(response)
+            counts = count_data.get('counts') if isinstance(count_data, dict) else None
+            result_count = counts.get('posts') if isinstance(counts, dict) else None
+            if isinstance(result_count, bool) or not isinstance(result_count, int) or result_count < 0:
+                raise ValueError('Invalid post count from Danbooru')
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            await error('Could not connect to Danbooru.')
+            return
+        except (ValueError, TypeError):
+            await error('Invalid response from Danbooru.')
+            return
 
-    history_limit = recent_result_limit(result_count)
-    attempts = min(max(1, (result_count + 24) // 25), MAX_SEARCH_PAGES)
+        history_limit = recent_result_limit(result_count)
+        attempts = min(max(1, (result_count + 24) // 25), MAX_SEARCH_PAGES)
     oversized_video = None
     had_recent_post = False
     try:
@@ -1150,7 +1155,7 @@ async def _search_image(
                     await error(f'Danbooru redirected the request.')
                     return
                 if response.status != 200:
-                    errors = {403: 'Danbooru denied access.', 401: 'Invalid Danbooru credentials.', 429: 'Rate limit reached. Try again later.'}
+                    errors = {403: 'Danbooru denied access to the posts endpoint (HTTP 403). Check account permissions.', 401: 'Invalid Danbooru credentials.', 429: 'Rate limit reached. Try again later.'}
                     await error(errors.get(response.status, f'Danbooru error: {response.status}'))
                     return
                 posts = await bounded_json(response)
@@ -1165,6 +1170,8 @@ async def _search_image(
                 }[problem]
                 await error(f'Danbooru {explanation}')
                 return
+            if rating == "general" and not posts:
+                break
             valid = []
             guild_limit = interaction.guild.filesize_limit
             if not isinstance(guild_limit, int) or guild_limit <= 0:
