@@ -721,7 +721,7 @@ active_media_searches = 0
 
 
 autocomplete_cache = {}
-autocomplete_slots = asyncio.Semaphore(3)
+autocomplete_tasks = {}
 media_last_request = OrderedDict()
 RECENT_POST_LIMIT = 50
 MAX_SEARCH_PAGES = 100
@@ -856,35 +856,49 @@ async def fetch_suggestions(term):
         results = await bounded_json(response)
         return results if isinstance(results, list) else None
 
+async def refresh_suggestions(term):
+    try:
+        results = await asyncio.wait_for(fetch_suggestions(term), timeout=3.0)
+        if results is not None:
+            if len(autocomplete_cache) >= 1000:
+                autocomplete_cache.clear()
+            autocomplete_cache[term] = (time.monotonic(), results)
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+        pass
+    finally:
+        autocomplete_tasks.pop(term, None)
+
+
 async def tag_autocomplete(interaction: discord.Interaction, current: str):
     if interaction.guild_id != GUILD_ID or redact_secrets(current) != current:
         return []
     term = current.lower().strip()
     if len(term) < 2 or not valid_tag(term):
         return []
+    now = time.monotonic()
     cached = autocomplete_cache.get(term)
-    if cached and time.monotonic() - cached[0] < 300:
+    if cached and now - cached[0] < 300:
         results = cached[1]
+        from_prefix = False
     else:
-        try:
-            if autocomplete_slots.locked():
-                return []
-            async with autocomplete_slots:
-                results = await asyncio.wait_for(fetch_suggestions(term), timeout=1.1)
-            if results is None:
-                return []
-            if len(autocomplete_cache) >= 1000:
-                autocomplete_cache.clear()
-            autocomplete_cache[term] = (time.monotonic(), results)
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
-            return []
+        # Discord needs an immediate response, even if Danbooru is slow.
+        if term not in autocomplete_tasks and len(autocomplete_tasks) < 3:
+            autocomplete_tasks[term] = asyncio.create_task(refresh_suggestions(term))
+        results = []
+        from_prefix = True
+        for length in range(len(term) - 1, 1, -1):
+            prefix = autocomplete_cache.get(term[:length])
+            if prefix and now - prefix[0] < 300 and prefix[1]:
+                results = prefix[1]
+                break
     choices = []
     seen = set()
     for item in results:
         if not isinstance(item, dict):
             continue
         tag = item.get('value') or item.get('name')
-        if not isinstance(tag, str) or not valid_tag(tag) or len(tag) > 100 or tag in seen:
+        if (not isinstance(tag, str) or not valid_tag(tag) or tag in seen
+                or (from_prefix and term not in tag)):
             continue
         seen.add(tag)
         choices.append(app_commands.Choice(name=tag, value=tag))
@@ -1111,10 +1125,11 @@ async def _search_image(
     seen_ids = set()
     search_key = media_search_key(rating, tags)
     rating_filter = '-rating:e' if rating == 'any' else f'rating:{rating}'
-    if rating == "general":
-        auth_headers["User-Agent"] = f"Gabiiv2.0/2.0 (user #{DANBOORU_USER_ID})"
-        history_limit = RECENT_POST_LIMIT
-        attempts = 12
+    history_limit = RECENT_POST_LIMIT
+    attempts = 12
+    count_unavailable = False
+    if rating == 'general':
+        auth_headers['User-Agent'] = f'Gabiiv2.0/2.0 (user #{DANBOORU_USER_ID})'
     else:
         try:
             await rate_limit()
@@ -1128,28 +1143,31 @@ async def _search_image(
                     log_redirect(response)
                     await error('Danbooru redirected the request.')
                     return
-                if response.status != 200:
+                if response.status == 403:
+                    count_unavailable = True
+                    print('Gabii count request denied (HTTP 403); trying posts.', flush=True)
+                elif response.status != 200:
                     errors = {
-                        403: 'Danbooru denied access to the count endpoint (HTTP 403).',
                         401: 'Invalid Danbooru credentials.',
                         429: 'Rate limit reached. Try again later.',
                     }
                     await error(errors.get(response.status, f'Danbooru error: {response.status}'))
                     return
-                count_data = await bounded_json(response)
-            counts = count_data.get('counts') if isinstance(count_data, dict) else None
-            result_count = counts.get('posts') if isinstance(counts, dict) else None
-            if isinstance(result_count, bool) or not isinstance(result_count, int) or result_count < 0:
-                raise ValueError('Invalid post count from Danbooru')
+                else:
+                    count_data = await bounded_json(response)
+            if not count_unavailable:
+                counts = count_data.get('counts') if isinstance(count_data, dict) else None
+                result_count = counts.get('posts') if isinstance(counts, dict) else None
+                if isinstance(result_count, bool) or not isinstance(result_count, int) or result_count < 0:
+                    raise ValueError('Invalid post count from Danbooru')
+                history_limit = recent_result_limit(result_count)
+                attempts = min(max(1, (result_count + 24) // 25), MAX_SEARCH_PAGES)
         except (aiohttp.ClientError, asyncio.TimeoutError):
             await error('Could not connect to Danbooru.')
             return
         except (ValueError, TypeError):
             await error('Invalid response from Danbooru.')
             return
-
-        history_limit = recent_result_limit(result_count)
-        attempts = min(max(1, (result_count + 24) // 25), MAX_SEARCH_PAGES)
     oversized_video = None
     had_recent_post = False
     try:
@@ -1186,8 +1204,10 @@ async def _search_image(
                 }[problem]
                 await error(f'Danbooru {explanation}')
                 return
-            if rating == "general" and not posts:
+            if not posts:
                 break
+            if count_unavailable and attempt == 0 and len(posts) < params['limit']:
+                history_limit = min(recent_result_limit(len(posts)), len(posts) - 1)
             valid = []
             guild_limit = interaction.guild.filesize_limit
             if not isinstance(guild_limit, int) or guild_limit <= 0:
