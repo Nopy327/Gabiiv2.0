@@ -4,6 +4,7 @@ import io
 import base64
 import json
 import logging
+import traceback
 import tempfile
 import shutil
 import math
@@ -575,6 +576,17 @@ class GabiiAI:
                 await self.send(target, reply or "", text_limit=450, force_sorrow=insult)
         except (aiohttp.ClientError, TimeoutError, ValueError, discord.HTTPException) as exc:
             print(f"Gabii AI error: {type(exc).__name__}", flush=True)
+
+# GABII_DIAGNOSTICS_V1
+_required_settings = (
+    'DISCORD_TOKEN', 'GUILD_ID', 'DANBOORU_USERNAME', 'DANBOORU_API_KEY',
+    'DANBOORU_USER_ID', 'DANBOORU_AUTOCOMPLETE_KEY',
+)
+_missing_settings = [name for name in _required_settings if not os.getenv(name, '').strip()]
+if _missing_settings:
+    raise SystemExit('Missing Railway variables: ' + ', '.join(_missing_settings))
+if not os.environ['GUILD_ID'].strip().isdigit():
+    raise SystemExit('GUILD_ID must contain only digits.')
 
 TOKEN = os.environ['DISCORD_TOKEN']
 GUILD_ID = int(os.environ['GUILD_ID'])
@@ -1150,6 +1162,10 @@ async def _search_image(
                 params = {'tags': ' '.join([rating_filter, *tags, '-loli', 'random:5']), 'limit': 5}
             await rate_limit()
             async with bot.session.get(API_URL, params=params, headers=auth_headers, allow_redirects=False) as response:
+                if rating == 'general' and response.status != 200:
+                    print(f'Gabii general posts request: HTTP {response.status}; '
+                          f'JSON response: {response.content_type == "application/json"}; '
+                          f'Cloudflare challenge: {response.headers.get("cf-mitigated") == "challenge"}', flush=True)
                 if 300 <= response.status < 400:
                     log_redirect(response)
                     await error(f'Danbooru redirected the request.')
@@ -1450,7 +1466,12 @@ async def command_error(interaction, error):
     if isinstance(error, app_commands.CommandOnCooldown):
         message = f'Wait {error.retry_after:.1f} seconds.'
     else:
-        print(type(error).__name__, flush=True)
+        if interaction.command and interaction.command.name in {'image', 'cleanimage', 'help'}:
+            frames = traceback.extract_tb(original.__traceback__)
+            locations = ' > '.join(f'{frame.name}:{frame.lineno}' for frame in frames[-5:])
+            print(f'Gabii command failure: {type(original).__name__}; {locations}', flush=True)
+        else:
+            print(type(error).__name__, flush=True)
         message = 'An unexpected error occurred.'
     if interaction.response.is_done():
         await interaction.followup.send(message, ephemeral=True)
@@ -1462,5 +1483,7 @@ if __name__ == '__main__':
     try:
         bot.run(TOKEN, log_handler=None)
     except Exception as exc:
-        logging.getLogger('gabii').error('Bot stopped: %s', type(exc).__name__)
+        frames = traceback.extract_tb(exc.__traceback__)
+        locations = ' > '.join(f'{frame.name}:{frame.lineno}' for frame in frames[-5:])
+        logging.getLogger('gabii').error('Bot stopped: %s; %s', type(exc).__name__, locations)
         raise SystemExit(1) from None
