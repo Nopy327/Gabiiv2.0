@@ -62,16 +62,11 @@ def patch(source):
         "            allowed_ratings = {'g', 's'} if rating == 'any' else {RATINGS[rating]}")
     source = replace_once(source,
         "                history_limit = recent_result_limit(result_count)",
-        "                history_limit = min(RECENT_POST_LIMIT, max(0, result_count - 1))")
+        "                history_limit = (min(RECENT_POST_LIMIT, max(1, result_count - 1)) if result_count else 0)")
     source = replace_once(source,
         "            if count_unavailable and attempt == 0 and len(posts) < params['limit']:\n"
         "                history_limit = min(recent_result_limit(len(posts)), len(posts) - 1)",
-        "            if attempt == 0 and len(posts) < params['limit']:\n"
-        "                history_limit = min(history_limit, max(0, len(posts) - 1))")
-    source = replace_once(source,
-        "                history_limit = RECENT_POST_LIMIT\n"
-        "                eligible = general_candidate_count(posts, wants_video, wants_animation, clean, max_size)",
-        "                eligible = general_candidate_count(posts, wants_video, wants_animation, clean, max_size)")
+        '')
     # Preserve the existing permission checks and request handling while
     # randomizing candidate ordering for every rating.
     source = replace_once(source,
@@ -88,7 +83,7 @@ def patch(source):
         raise ValueError('Unexpected rating choices; no changes written.')
     source = source.replace("name='Any (excluding explicit)'", "name='Any (General/Sensitive)'")
     source = source.replace('Repeat avoidance adjusts to the number of matching results; searches under three results can repeat.',
-                            'All five ratings keep separate histories of up to 50 results; smaller searches cycle when exhausted.')
+                            'All five ratings keep separate per-search histories of up to 50 results.')
     ast.parse(source)
     return source
 

@@ -799,7 +799,7 @@ last_request = 0.0
 HELP_TEXT = '''/image — general images.
 /cleanimage — no details.
 /ratedimage and /cleanratedimage — age-restricted channels only.
-Tag1 required; tag2 optional. Use autocomplete. Add video or animated for videos. All five ratings keep separate histories of up to 50 results; smaller searches cycle when exhausted. Compression when possible.
+Tag1 required; tag2 optional. Use autocomplete. Add video or animated for videos. All five ratings keep separate per-search histories of up to 50 results. Compression when possible.
 
 AI: Ping @Gabii. Automatic replies every 20 eligible messages. Reads 40 recent channel messages, up to 20 additional earlier messages by the current speaker, and two images. Chat and images go to the AI provider. Daily limit: 500 requests.'''
 
@@ -1233,7 +1233,10 @@ async def _search_image(
                 result_count = counts.get('posts') if isinstance(counts, dict) else None
                 if isinstance(result_count, bool) or not isinstance(result_count, int) or result_count < 0:
                     raise ValueError('Invalid post count from Danbooru')
-                history_limit = min(RECENT_POST_LIMIT, max(0, result_count - 1))
+                history_limit = (
+                    min(RECENT_POST_LIMIT, max(1, result_count - 1))
+                    if result_count else 0
+                )
                 attempts = min(max(1, (result_count + 24) // 25), MAX_SEARCH_PAGES)
         except (aiohttp.ClientError, asyncio.TimeoutError):
             await error('Could not connect to Danbooru.')
@@ -1279,8 +1282,6 @@ async def _search_image(
                 return
             if not posts:
                 break
-            if attempt == 0 and len(posts) < params['limit']:
-                history_limit = min(history_limit, max(0, len(posts) - 1))
             valid = []
             guild_limit = interaction.guild.filesize_limit
             if not isinstance(guild_limit, int) or guild_limit <= 0:
