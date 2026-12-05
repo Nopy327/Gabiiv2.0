@@ -747,6 +747,8 @@ def recent_result_limit(result_count):
 
 
 # GABII_STRICT_GENERAL_HISTORY_V2
+# GABII_SAFE_SEARCH_V3
+SAFE_HISTORY_RATINGS = frozenset({"general", "sensitive", "any"})
 def general_post_keys(post):
     keys = {('id', str(post['id']))}
     digest = post.get('md5')
@@ -765,7 +767,8 @@ def general_post_is_recent(key, post):
 
 async def send_unique_general_post(key, post, sender):
     # Claim both the post ID and file fingerprint before any await.
-    if post.get('rating') != 'g' or general_post_is_recent(key, post):
+    permitted = {'general': {'g'}, 'sensitive': {'s'}, 'any': {'g', 's'}}.get(key[0], set())
+    if post.get('rating') not in permitted or general_post_is_recent(key, post):
         return False
     keys = general_post_keys(post)
     claims = {(key, item) for item in keys}
@@ -773,21 +776,21 @@ async def send_unique_general_post(key, post, sender):
     try:
         result = await sender()
         if result is False or result is None:
-            print('Gabii General upload not acknowledged; history unchanged', flush=True)
+            print('Gabii safe-media upload not acknowledged; history unchanged', flush=True)
             return False
         history = recent_posts_by_search.setdefault(key, deque(maxlen=RECENT_POST_LIMIT))
         history.append(keys)
         recent_posts_by_search.move_to_end(key)
         while len(recent_posts_by_search) > MAX_SEARCH_HISTORIES:
             recent_posts_by_search.popitem(last=False)
-        print(f"Gabii General result recorded: post {post['id']}; history {len(history)}/{RECENT_POST_LIMIT}", flush=True)
+        print(f"Gabii safe-media result recorded: post {post['id']}; history {len(history)}/{RECENT_POST_LIMIT}", flush=True)
         return True
     finally:
         pending_posts.difference_update(claims)
 
 
 def post_is_recent(key, post, history_limit=RECENT_POST_LIMIT):
-    if key[0] == 'general':
+    if key[0] in SAFE_HISTORY_RATINGS:
         return general_post_is_recent(key, post)
     post_id = str(post['id'])
     history = recent_posts_by_search.get(key, ())
@@ -796,7 +799,7 @@ def post_is_recent(key, post, history_limit=RECENT_POST_LIMIT):
 
 
 async def send_unique_post(key, post, sender, history_limit=RECENT_POST_LIMIT):
-    if key[0] == 'general':
+    if key[0] in SAFE_HISTORY_RATINGS:
         return await send_unique_general_post(key, post, sender)
     # Claim before an await, including concurrent invocations of the same search.
     post_id = str(post['id'])
@@ -824,7 +827,7 @@ last_request = 0.0
 HELP_TEXT = '''/image — general images.
 /cleanimage — no details.
 /ratedimage and /cleanratedimage — age-restricted channels only.
-Tag1 required; tag2 optional. Use autocomplete. Add video or animated for videos. Repeat avoidance adjusts to the number of matching results; searches under three results can repeat. Compression when possible.
+Tag1 required; tag2 optional. Use autocomplete. Add video or animated for videos. General/Sensitive/Any avoid the last 50 results per search. Compression when possible.
 
 AI: Ping @Gabii. Automatic replies every 20 eligible messages. Reads 40 recent channel messages, up to 20 additional earlier messages by the current speaker, and two images. Chat and images go to the AI provider. Daily limit: 500 requests.'''
 
@@ -945,12 +948,12 @@ async def tag_autocomplete(interaction: discord.Interaction, current: str):
         selected_rating = getattr(interaction.namespace, 'rating', None)
         selected_rating = getattr(selected_rating, 'value', selected_rating)
         general_search = command_name in {'image', 'cleanimage'} or (
-            command_name in {'ratedimage', 'cleanratedimage'} and selected_rating == 'general')
+            command_name in {'ratedimage', 'cleanratedimage'} and selected_rating in SAFE_HISTORY_RATINGS)
         task = autocomplete_tasks.get(term)
         if general_search and task is not None:
             # Keep within Discord's response deadline; allow the shared fetch to finish.
             try:
-                await asyncio.wait_for(asyncio.shield(task), timeout=1.6)
+                await asyncio.wait_for(asyncio.shield(task), timeout=1.9)
             except asyncio.TimeoutError:
                 pass
             fresh = autocomplete_cache.get(term)
@@ -1224,7 +1227,7 @@ async def _search_image(
     auth_headers = basic_auth_headers(DANBOORU_USERNAME, DANBOORU_API_KEY)
     seen_ids = set()
     search_key = media_search_key(rating, tags)
-    rating_filter = '-rating:e' if rating == 'any' else f'rating:{rating}'
+    rating_filter = 'rating:g,s' if rating == 'any' else f'rating:{rating}'
     history_limit = RECENT_POST_LIMIT
     attempts = 12
     count_unavailable = False
@@ -1260,7 +1263,7 @@ async def _search_image(
                 result_count = counts.get('posts') if isinstance(counts, dict) else None
                 if isinstance(result_count, bool) or not isinstance(result_count, int) or result_count < 0:
                     raise ValueError('Invalid post count from Danbooru')
-                history_limit = recent_result_limit(result_count)
+                history_limit = RECENT_POST_LIMIT if rating in SAFE_HISTORY_RATINGS else recent_result_limit(result_count)
                 attempts = min(max(1, (result_count + 24) // 25), MAX_SEARCH_PAGES)
         except (aiohttp.ClientError, asyncio.TimeoutError):
             await error('Could not connect to Danbooru.')
@@ -1272,7 +1275,7 @@ async def _search_image(
     had_recent_post = False
     try:
         for attempt in range(attempts):
-            allowed_ratings = NON_EXPLICIT_RATINGS if rating == 'any' else {RATINGS[rating]}
+            allowed_ratings = {'g', 's'} if rating == 'any' else {RATINGS[rating]}
             if enhanced:
                 # Search as far as the result count permits, with a bounded page cap.
                 params = {'tags': ' '.join([rating_filter, *tags]), 'limit': 25, 'page': attempt + 1}
@@ -1306,7 +1309,7 @@ async def _search_image(
                 return
             if not posts:
                 break
-            if count_unavailable and attempt == 0 and len(posts) < params['limit']:
+            if rating not in SAFE_HISTORY_RATINGS and count_unavailable and attempt == 0 and len(posts) < params['limit']:
                 history_limit = min(recent_result_limit(len(posts)), len(posts) - 1)
             valid = []
             guild_limit = interaction.guild.filesize_limit
@@ -1318,6 +1321,8 @@ async def _search_image(
                 history_limit = RECENT_POST_LIMIT
                 eligible = general_candidate_count(posts, wants_video, wants_animation, clean, max_size)
                 print(f'Gabii General page {attempt + 1}: {len(posts)} posts, {eligible} eligible, history {len(recent_posts_by_search.get(search_key, ()))}', flush=True)
+                random.shuffle(posts)
+            elif rating in SAFE_HISTORY_RATINGS:
                 random.shuffle(posts)
             for post in posts:
                 if isinstance(post, dict) and str(post.get('id')) in seen_ids:
@@ -1349,7 +1354,7 @@ async def _search_image(
                         continue
                     size = post.get('file_size')
                     if isinstance(size, int) and size > video_max_size:
-                        if rating != 'general' or oversized_video is None:
+                        if rating not in SAFE_HISTORY_RATINGS or oversized_video is None:
                             oversized_video = post
                         seen_ids.add(str(post['id']))
                         continue
@@ -1373,7 +1378,7 @@ async def _search_image(
                 continue
             random.shuffle(valid)
             if enhanced:
-                valid = valid[:10] if rating == 'general' else valid[:3]
+                valid = valid[:10] if rating in SAFE_HISTORY_RATINGS else valid[:3]
             # Upload playable original media; preserve audio and avoid image decoding.
             for post, url in valid:
                 ext = post.get('file_ext')
@@ -1388,12 +1393,12 @@ async def _search_image(
                             if response.status != 200:
                                 continue
                             if response.content_length is not None and response.content_length > video_max_size:
-                                if rating != 'general' or oversized_video is None:
+                                if rating not in SAFE_HISTORY_RATINGS or oversized_video is None:
                                     oversized_video = post
                                 continue
                             async for chunk in response.content.iter_chunked(65536):
                                 if buffer.tell() + len(chunk) > video_max_size:
-                                    if rating != 'general' or oversized_video is None:
+                                    if rating not in SAFE_HISTORY_RATINGS or oversized_video is None:
                                         oversized_video = post
                                     break
                                 buffer.write(chunk)
@@ -1570,7 +1575,7 @@ async def cleanimage(interaction: discord.Interaction, tag1: str, tag2: str | No
 
 @bot.tree.command(name='ratedimage', description='Retrieve media from Danbooru.', guild=guild, nsfw=True)
 @app_commands.describe(rating='Image rating', tag1='First search tag', tag2='Second search tag (optional)')
-@app_commands.choices(rating=[app_commands.Choice(name=label.capitalize(), value=label) for label in RATINGS] + [app_commands.Choice(name='Any (excluding explicit)', value='any')])
+@app_commands.choices(rating=[app_commands.Choice(name=label.capitalize(), value=label) for label in RATINGS] + [app_commands.Choice(name='Any (General/Sensitive)', value='any')])
 @app_commands.autocomplete(tag1=tag_autocomplete, tag2=tag_autocomplete)
 @app_commands.checks.cooldown(1, 5.0, key=lambda i: i.user.id)
 async def ratedimage(interaction: discord.Interaction, rating: app_commands.Choice[str], tag1: str, tag2: str | None = None):
@@ -1578,7 +1583,7 @@ async def ratedimage(interaction: discord.Interaction, rating: app_commands.Choi
 
 @bot.tree.command(name='cleanratedimage', description='Send the original image with artist credit.', guild=guild, nsfw=True)
 @app_commands.describe(rating='Image rating', tag1='First search tag', tag2='Second search tag (optional)')
-@app_commands.choices(rating=[app_commands.Choice(name=label.capitalize(), value=label) for label in RATINGS] + [app_commands.Choice(name='Any (excluding explicit)', value='any')])
+@app_commands.choices(rating=[app_commands.Choice(name=label.capitalize(), value=label) for label in RATINGS] + [app_commands.Choice(name='Any (General/Sensitive)', value='any')])
 @app_commands.autocomplete(tag1=tag_autocomplete, tag2=tag_autocomplete)
 @app_commands.checks.cooldown(1, 5.0, key=lambda i: i.user.id)
 async def cleanratedimage(interaction: discord.Interaction, rating: app_commands.Choice[str], tag1: str, tag2: str | None = None):
