@@ -601,6 +601,7 @@ COUNT_URL = 'https://danbooru.donmai.us/counts/posts.json'
 AUTOCOMPLETE_URL = 'https://danbooru.donmai.us/autocomplete.json'
 RATINGS = {'general': 'g', 'sensitive': 's', 'questionable': 'q', 'explicit': 'e'}
 NON_EXPLICIT_RATINGS = frozenset({'g', 's', 'q'})
+HISTORY_RATINGS = frozenset((*RATINGS, 'any'))
 
 
 def credential_strings():
@@ -736,20 +737,9 @@ def media_search_key(rating, tags):
     return rating, tuple(sorted(set(tags)))
 
 
-def recent_result_limit(result_count):
-    if result_count < 3:
-        return 0
-    if result_count < 10:
-        return 3
-    if result_count < 50:
-        return 10
-    return RECENT_POST_LIMIT
-
-
 # GABII_STRICT_GENERAL_HISTORY_V2
 # GABII_SAFE_SEARCH_V3
-SAFE_HISTORY_RATINGS = frozenset({"general", "sensitive", "any"})
-def general_post_keys(post):
+def history_post_keys(post):
     keys = {('id', str(post['id']))}
     digest = post.get('md5')
     if isinstance(digest, str) and re.fullmatch(r'[0-9a-fA-F]{32}', digest):
@@ -757,68 +747,49 @@ def general_post_keys(post):
     return frozenset(keys)
 
 
-def general_post_is_recent(key, post):
-    keys = general_post_keys(post)
+def history_post_is_recent(key, post):
+    keys = history_post_keys(post)
     history = recent_posts_by_search.get(key, ())
     return any(keys & old for old in history) or any(
         (key, item) in pending_posts for item in keys
     )
 
 
-async def send_unique_general_post(key, post, sender):
+async def send_unique_history_post(key, post, sender):
     # Claim both the post ID and file fingerprint before any await.
-    permitted = {'general': {'g'}, 'sensitive': {'s'}, 'any': {'g', 's'}}.get(key[0], set())
-    if post.get('rating') not in permitted or general_post_is_recent(key, post):
+    if key[0] == 'any':
+        permitted = {'g', 's'}
+    elif key[0] in RATINGS:
+        permitted = {RATINGS[key[0]]}
+    else:
+        permitted = set()
+    if post.get('rating') not in permitted or history_post_is_recent(key, post):
         return False
-    keys = general_post_keys(post)
+    keys = history_post_keys(post)
     claims = {(key, item) for item in keys}
     pending_posts.update(claims)
     try:
         result = await sender()
         if result is False or result is None:
-            print('Gabii safe-media upload not acknowledged; history unchanged', flush=True)
+            print('Gabii media upload not acknowledged; history unchanged', flush=True)
             return False
         history = recent_posts_by_search.setdefault(key, deque(maxlen=RECENT_POST_LIMIT))
         history.append(keys)
         recent_posts_by_search.move_to_end(key)
         while len(recent_posts_by_search) > MAX_SEARCH_HISTORIES:
             recent_posts_by_search.popitem(last=False)
-        print(f"Gabii safe-media result recorded: post {post['id']}; history {len(history)}/{RECENT_POST_LIMIT}", flush=True)
+        print(f"Gabii media result recorded: post {post['id']}; history {len(history)}/{RECENT_POST_LIMIT}", flush=True)
         return True
     finally:
         pending_posts.difference_update(claims)
 
 
-def post_is_recent(key, post, history_limit=RECENT_POST_LIMIT):
-    if key[0] in SAFE_HISTORY_RATINGS:
-        return general_post_is_recent(key, post)
-    post_id = str(post['id'])
-    history = recent_posts_by_search.get(key, ())
-    recent_ids = tuple(history)[-history_limit:] if history_limit else ()
-    return post_id in recent_ids or (key, post_id) in pending_posts
+def post_is_recent(key, post):
+    return history_post_is_recent(key, post)
 
 
-async def send_unique_post(key, post, sender, history_limit=RECENT_POST_LIMIT):
-    if key[0] in SAFE_HISTORY_RATINGS:
-        return await send_unique_general_post(key, post, sender)
-    # Claim before an await, including concurrent invocations of the same search.
-    post_id = str(post['id'])
-    if post_is_recent(key, post, history_limit):
-        return False
-    claim = (key, post_id)
-    pending_posts.add(claim)
-    try:
-        result = await sender()
-        if result is False or result is None:
-            return False
-        history = recent_posts_by_search.setdefault(key, deque(maxlen=RECENT_POST_LIMIT))
-        history.append(post_id)
-        recent_posts_by_search.move_to_end(key)
-        while len(recent_posts_by_search) > MAX_SEARCH_HISTORIES:
-            recent_posts_by_search.popitem(last=False)
-        return True
-    finally:
-        pending_posts.discard(claim)
+async def send_unique_post(key, post, sender):
+    return await send_unique_history_post(key, post, sender)
 
 
 api_lock = asyncio.Lock()
@@ -827,7 +798,7 @@ last_request = 0.0
 HELP_TEXT = '''/image — general images.
 /cleanimage — no details.
 /ratedimage and /cleanratedimage — age-restricted channels only.
-Tag1 required; tag2 optional. Use autocomplete. Add video or animated for videos. General/Sensitive/Any avoid the last 50 results per search. Compression when possible.
+Tag1 required; tag2 optional. Use autocomplete. Add video or animated for videos. All five rating options avoid the last 50 results per rating/tag search. Compression when possible.
 
 AI: Ping @Gabii. Automatic replies every 20 eligible messages. Reads 40 recent channel messages, up to 20 additional earlier messages by the current speaker, and two images. Chat and images go to the AI provider. Daily limit: 500 requests.'''
 
@@ -945,10 +916,8 @@ async def tag_autocomplete(interaction: discord.Interaction, current: str):
         results = []
         from_prefix = True
         command_name = getattr(interaction.command, 'name', '')
-        selected_rating = getattr(interaction.namespace, 'rating', None)
-        selected_rating = getattr(selected_rating, 'value', selected_rating)
-        general_search = command_name in {'image', 'cleanimage'} or (
-            command_name in {'ratedimage', 'cleanratedimage'} and selected_rating in SAFE_HISTORY_RATINGS)
+        rated_search = command_name in {'ratedimage', 'cleanratedimage'}
+        general_search = command_name in {'image', 'cleanimage'} or rated_search
         task = autocomplete_tasks.get(term)
         if general_search and task is not None:
             # Keep within Discord's response deadline; allow the shared fetch to finish.
@@ -1263,7 +1232,6 @@ async def _search_image(
                 result_count = counts.get('posts') if isinstance(counts, dict) else None
                 if isinstance(result_count, bool) or not isinstance(result_count, int) or result_count < 0:
                     raise ValueError('Invalid post count from Danbooru')
-                history_limit = RECENT_POST_LIMIT if rating in SAFE_HISTORY_RATINGS else recent_result_limit(result_count)
                 attempts = min(max(1, (result_count + 24) // 25), MAX_SEARCH_PAGES)
         except (aiohttp.ClientError, asyncio.TimeoutError):
             await error('Could not connect to Danbooru.')
@@ -1309,8 +1277,6 @@ async def _search_image(
                 return
             if not posts:
                 break
-            if rating not in SAFE_HISTORY_RATINGS and count_unavailable and attempt == 0 and len(posts) < params['limit']:
-                history_limit = min(recent_result_limit(len(posts)), len(posts) - 1)
             valid = []
             guild_limit = interaction.guild.filesize_limit
             if not isinstance(guild_limit, int) or guild_limit <= 0:
@@ -1318,11 +1284,10 @@ async def _search_image(
             max_size = min(guild_limit, 10 * 1024 * 1024)
             video_max_size = min(guild_limit, 25 * 1024 * 1024)
             if rating == 'general':
-                history_limit = RECENT_POST_LIMIT
                 eligible = general_candidate_count(posts, wants_video, wants_animation, clean, max_size)
                 print(f'Gabii General page {attempt + 1}: {len(posts)} posts, {eligible} eligible, history {len(recent_posts_by_search.get(search_key, ()))}', flush=True)
                 random.shuffle(posts)
-            elif rating in SAFE_HISTORY_RATINGS:
+            else:
                 random.shuffle(posts)
             for post in posts:
                 if isinstance(post, dict) and str(post.get('id')) in seen_ids:
@@ -1342,7 +1307,7 @@ async def _search_image(
                 ext = post.get('file_ext')
                 is_video = ext in {'mp4', 'webm'}
                 is_animation = is_video or (enhanced and wants_animation and ext == 'gif')
-                if enhanced and post_is_recent(search_key, post, history_limit):
+                if enhanced and post_is_recent(search_key, post):
                     had_recent_post = True
                     continue
                 if is_video:
@@ -1354,7 +1319,7 @@ async def _search_image(
                         continue
                     size = post.get('file_size')
                     if isinstance(size, int) and size > video_max_size:
-                        if rating not in SAFE_HISTORY_RATINGS or oversized_video is None:
+                        if rating not in HISTORY_RATINGS or oversized_video is None:
                             oversized_video = post
                         seen_ids.add(str(post['id']))
                         continue
@@ -1378,7 +1343,7 @@ async def _search_image(
                 continue
             random.shuffle(valid)
             if enhanced:
-                valid = valid[:10] if rating in SAFE_HISTORY_RATINGS else valid[:3]
+                valid = valid[:10] if rating in HISTORY_RATINGS else valid[:3]
             # Upload playable original media; preserve audio and avoid image decoding.
             for post, url in valid:
                 ext = post.get('file_ext')
@@ -1393,12 +1358,12 @@ async def _search_image(
                             if response.status != 200:
                                 continue
                             if response.content_length is not None and response.content_length > video_max_size:
-                                if rating not in SAFE_HISTORY_RATINGS or oversized_video is None:
+                                if rating not in HISTORY_RATINGS or oversized_video is None:
                                     oversized_video = post
                                 continue
                             async for chunk in response.content.iter_chunked(65536):
                                 if buffer.tell() + len(chunk) > video_max_size:
-                                    if rating not in SAFE_HISTORY_RATINGS or oversized_video is None:
+                                    if rating not in HISTORY_RATINGS or oversized_video is None:
                                         oversized_video = post
                                     break
                                 buffer.write(chunk)
@@ -1423,7 +1388,7 @@ async def _search_image(
                                 if enhanced:
                                     sent = await send_unique_post(search_key, post, lambda: interaction.followup.send(content=caption[:2000],
                                         file=discord.File(buffer, filename=f"gabii-{post['id']}.{ext}"),
-                                        allowed_mentions=discord.AllowedMentions.none()), history_limit)
+                                        allowed_mentions=discord.AllowedMentions.none()))
                                     if sent:
                                         return
                                     had_recent_post = True
@@ -1460,7 +1425,7 @@ async def _search_image(
                             buffer.seek(0)
                             filename = f"{post['id']}.{ext}"
                             if enhanced:
-                                if await send_unique_post(search_key, post, lambda: interaction.followup.send(content=f'Author: {get_author(post)}', file=discord.File(buffer, filename=filename), allowed_mentions=discord.AllowedMentions.none()), history_limit):
+                                if await send_unique_post(search_key, post, lambda: interaction.followup.send(content=f'Author: {get_author(post)}', file=discord.File(buffer, filename=filename), allowed_mentions=discord.AllowedMentions.none())):
                                     return
                                 had_recent_post = True
                                 continue
@@ -1512,7 +1477,7 @@ async def _search_image(
                                 inline=True
                             )
                             if enhanced:
-                                if await send_unique_post(search_key, post, lambda: interaction.followup.send(embed=embed, file=discord.File(buffer, filename=filename)), history_limit):
+                                if await send_unique_post(search_key, post, lambda: interaction.followup.send(embed=embed, file=discord.File(buffer, filename=filename))):
                                     return
                                 had_recent_post = True
                                 continue
@@ -1527,7 +1492,7 @@ async def _search_image(
                     return True
                 return await interaction.followup.send(content=f"<{post_page_url(oversized_video)}>",
                     allowed_mentions=discord.AllowedMentions.none())
-            if await send_unique_post(search_key, oversized_video, upload_or_link, history_limit):
+            if await send_unique_post(search_key, oversized_video, upload_or_link):
                 return
             had_recent_post = True
             oversized_video = None
