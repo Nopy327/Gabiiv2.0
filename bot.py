@@ -746,7 +746,49 @@ def recent_result_limit(result_count):
     return RECENT_POST_LIMIT
 
 
+# GABII_STRICT_GENERAL_HISTORY_V2
+def general_post_keys(post):
+    keys = {('id', str(post['id']))}
+    digest = post.get('md5')
+    if isinstance(digest, str) and re.fullmatch(r'[0-9a-fA-F]{32}', digest):
+        keys.add(('md5', digest.lower()))
+    return frozenset(keys)
+
+
+def general_post_is_recent(key, post):
+    keys = general_post_keys(post)
+    history = recent_posts_by_search.get(key, ())
+    return any(keys & old for old in history) or any(
+        (key, item) in pending_posts for item in keys
+    )
+
+
+async def send_unique_general_post(key, post, sender):
+    # Claim both the post ID and file fingerprint before any await.
+    if post.get('rating') != 'g' or general_post_is_recent(key, post):
+        return False
+    keys = general_post_keys(post)
+    claims = {(key, item) for item in keys}
+    pending_posts.update(claims)
+    try:
+        result = await sender()
+        if result is False or result is None:
+            print('Gabii General upload not acknowledged; history unchanged', flush=True)
+            return False
+        history = recent_posts_by_search.setdefault(key, deque(maxlen=RECENT_POST_LIMIT))
+        history.append(keys)
+        recent_posts_by_search.move_to_end(key)
+        while len(recent_posts_by_search) > MAX_SEARCH_HISTORIES:
+            recent_posts_by_search.popitem(last=False)
+        print(f"Gabii General result recorded: post {post['id']}; history {len(history)}/{RECENT_POST_LIMIT}", flush=True)
+        return True
+    finally:
+        pending_posts.difference_update(claims)
+
+
 def post_is_recent(key, post, history_limit=RECENT_POST_LIMIT):
+    if key[0] == 'general':
+        return general_post_is_recent(key, post)
     post_id = str(post['id'])
     history = recent_posts_by_search.get(key, ())
     recent_ids = tuple(history)[-history_limit:] if history_limit else ()
@@ -754,6 +796,8 @@ def post_is_recent(key, post, history_limit=RECENT_POST_LIMIT):
 
 
 async def send_unique_post(key, post, sender, history_limit=RECENT_POST_LIMIT):
+    if key[0] == 'general':
+        return await send_unique_general_post(key, post, sender)
     # Claim before an await, including concurrent invocations of the same search.
     post_id = str(post['id'])
     if post_is_recent(key, post, history_limit):
@@ -1271,10 +1315,9 @@ async def _search_image(
             max_size = min(guild_limit, 10 * 1024 * 1024)
             video_max_size = min(guild_limit, 25 * 1024 * 1024)
             if rating == 'general':
-                # A complete small result set should cycle rather than deadlock at 50.
-                if attempt == 0 and len(posts) < params['limit']:
-                    eligible = general_candidate_count(posts, wants_video, wants_animation, clean, max_size)
-                    history_limit = min(RECENT_POST_LIMIT, max(0, eligible - 1))
+                history_limit = RECENT_POST_LIMIT
+                eligible = general_candidate_count(posts, wants_video, wants_animation, clean, max_size)
+                print(f'Gabii General page {attempt + 1}: {len(posts)} posts, {eligible} eligible, history {len(recent_posts_by_search.get(search_key, ()))}', flush=True)
                 random.shuffle(posts)
             for post in posts:
                 if isinstance(post, dict) and str(post.get('id')) in seen_ids:
