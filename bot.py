@@ -756,9 +756,13 @@ def media_search_key(rating, tags):
 
 def result_history_limit(result_count):
     return (
-        min(RECENT_POST_LIMIT, max(1, result_count - 1))
+        min(RECENT_POST_LIMIT, max(0, result_count - 1))
         if result_count else RECENT_POST_LIMIT
     )
+
+
+def eligible_history_limit(eligible_count):
+    return min(RECENT_POST_LIMIT, max(0, eligible_count - 1))
 
 
 def serialized_media_search_key(key):
@@ -1208,13 +1212,21 @@ async def send_compressed_video(interaction, post, limit, clean):
 
 
 # GABII_GENERAL_SEARCH_FIX_V1
-def general_candidate_count(posts, wants_video, wants_animation, clean, max_size):
+def media_candidate_count(
+    posts, wants_video, wants_animation, clean, max_size, allowed_ratings=None,
+):
+    if allowed_ratings is None:
+        allowed_ratings = {'g'}
     ids = set()
     for post in posts:
-        if not isinstance(post, dict) or post.get('rating') != 'g':
+        if not isinstance(post, dict) or post.get('rating') not in allowed_ratings:
             continue
         if post.get('is_deleted') or post.get('is_banned'):
             continue
+        if post.get('rating') == 'e':
+            tag_string = post.get('tag_string')
+            if not isinstance(tag_string, str) or not tag_string.strip() or 'loli' in tag_string.lower().split():
+                continue
         pid = str(post.get('id', ''))
         if not pid.isascii() or not pid.isdigit() or len(pid) > 24 or redact_secrets(pid) != pid:
             continue
@@ -1359,8 +1371,13 @@ async def _search_image(
                 guild_limit = 10 * 1024 * 1024
             max_size = min(guild_limit, 10 * 1024 * 1024)
             video_max_size = min(guild_limit, 25 * 1024 * 1024)
+            eligible = media_candidate_count(
+                posts, wants_video, wants_animation, clean, max_size,
+                allowed_ratings,
+            )
+            if attempt == 0 and (len(posts) < params['limit'] or attempts == 1) and eligible:
+                history_limit = eligible_history_limit(eligible)
             if rating == 'general':
-                eligible = general_candidate_count(posts, wants_video, wants_animation, clean, max_size)
                 print(f'Gabii General page {attempt + 1}: {len(posts)} posts, {eligible} eligible, history {len(recent_posts_by_search.get(search_key, ()))}', flush=True)
                 random.shuffle(posts)
             else:

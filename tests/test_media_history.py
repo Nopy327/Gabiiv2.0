@@ -54,6 +54,30 @@ class MediaHistoryTests(unittest.TestCase):
     def test_zero_count_keeps_deduplication_enabled(self):
         self.assertEqual(bot.result_history_limit(0), bot.RECENT_POST_LIMIT)
 
+    def test_small_animated_search_cycles_after_all_distinct_results(self):
+        key = bot.media_search_key('questionable', ['nitori', 'animated_gif'])
+        posts = [
+            {
+                'id': str(post_id),
+                'rating': 'q',
+                'file_ext': 'gif',
+                'file_url': f'https://cdn.donmai.us/{post_id}.gif',
+            }
+            for post_id in range(10)
+        ]
+        eligible = bot.media_candidate_count(
+            posts, False, True, False, 10 * 1024 * 1024, {'q'},
+        )
+        history_limit = bot.eligible_history_limit(eligible)
+        for post in posts:
+            bot.persist_media_history(key, post)
+        bot.load_recent_media_history(key)
+
+        self.assertEqual(eligible, 10)
+        self.assertEqual(history_limit, 9)
+        self.assertFalse(bot.post_is_recent(key, posts[0], history_limit))
+        self.assertTrue(bot.post_is_recent(key, posts[1], history_limit))
+
 
 if __name__ == '__main__':
     unittest.main()
