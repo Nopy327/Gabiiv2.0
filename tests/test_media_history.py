@@ -53,6 +53,8 @@ class MediaHistoryTests(unittest.TestCase):
 
     def test_zero_count_keeps_deduplication_enabled(self):
         self.assertEqual(bot.result_history_limit(0), bot.RECENT_POST_LIMIT)
+        self.assertEqual(bot.result_history_limit(1), 1)
+        self.assertEqual(bot.eligible_history_limit(1), 1)
 
     def test_small_animated_search_cycles_after_all_distinct_results(self):
         key = bot.media_search_key('questionable', ['nitori', 'animated_gif'])

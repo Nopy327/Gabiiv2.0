@@ -756,13 +756,13 @@ def media_search_key(rating, tags):
 
 def result_history_limit(result_count):
     return (
-        min(RECENT_POST_LIMIT, max(0, result_count - 1))
+        min(RECENT_POST_LIMIT, max(1, result_count - 1))
         if result_count else RECENT_POST_LIMIT
     )
 
 
 def eligible_history_limit(eligible_count):
-    return min(RECENT_POST_LIMIT, max(0, eligible_count - 1))
+    return min(RECENT_POST_LIMIT, max(1, eligible_count - 1))
 
 
 def serialized_media_search_key(key):
@@ -1377,6 +1377,13 @@ async def _search_image(
             )
             if attempt == 0 and (len(posts) < params['limit'] or attempts == 1) and eligible:
                 history_limit = eligible_history_limit(eligible)
+                print(
+                    f'Gabii media search: rating {rating}, posts {len(posts)}, '
+                    f'eligible {eligible}, recent history '
+                    f'{len(recent_posts_by_search.get(search_key, ()))}, '
+                    f'window {history_limit}',
+                    flush=True,
+                )
             if rating == 'general':
                 print(f'Gabii General page {attempt + 1}: {len(posts)} posts, {eligible} eligible, history {len(recent_posts_by_search.get(search_key, ()))}', flush=True)
                 random.shuffle(posts)
