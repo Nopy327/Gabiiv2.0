@@ -897,7 +897,23 @@ async def tag_autocomplete(interaction: discord.Interaction, current: str):
             autocomplete_tasks[term] = asyncio.create_task(refresh_suggestions(term))
         results = []
         from_prefix = True
-        for length in range(len(term) - 1, 1, -1):
+        command_name = getattr(interaction.command, 'name', '')
+        selected_rating = getattr(interaction.namespace, 'rating', None)
+        selected_rating = getattr(selected_rating, 'value', selected_rating)
+        general_search = command_name in {'image', 'cleanimage'} or (
+            command_name in {'ratedimage', 'cleanratedimage'} and selected_rating == 'general')
+        task = autocomplete_tasks.get(term)
+        if general_search and task is not None:
+            # Keep within Discord's response deadline; allow the shared fetch to finish.
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=1.6)
+            except asyncio.TimeoutError:
+                pass
+            fresh = autocomplete_cache.get(term)
+            if fresh and time.monotonic() - fresh[0] < 300:
+                results = fresh[1]
+                from_prefix = False
+        for length in (range(len(term) - 1, 1, -1) if from_prefix else ()):
             prefix = autocomplete_cache.get(term[:length])
             if prefix and now - prefix[0] < 300 and prefix[1]:
                 results = prefix[1]
@@ -1101,6 +1117,35 @@ async def send_compressed_video(interaction, post, limit, clean):
             return False
 
 
+# GABII_GENERAL_SEARCH_FIX_V1
+def general_candidate_count(posts, wants_video, wants_animation, clean, max_size):
+    ids = set()
+    for post in posts:
+        if not isinstance(post, dict) or post.get('rating') != 'g':
+            continue
+        if post.get('is_deleted') or post.get('is_banned'):
+            continue
+        pid = str(post.get('id', ''))
+        if not pid.isascii() or not pid.isdigit() or len(pid) > 24 or redact_secrets(pid) != pid:
+            continue
+        if not allowed_media_url(post.get('file_url')):
+            continue
+        ext = post.get('file_ext')
+        if ext in {'mp4', 'webm'}:
+            if not wants_animation:
+                continue
+        elif wants_video or ext not in {'jpg', 'jpeg', 'png', 'gif', 'webp'}:
+            continue
+        elif clean:
+            if (post.get('file_size') or 0) > max_size:
+                continue
+        elif not (wants_animation and ext == 'gif'):
+            if (post.get('image_width') or 0) < 600 or (post.get('image_height') or 0) < 400:
+                continue
+        ids.add(pid)
+    return len(ids)
+
+
 async def _search_image(
     interaction, rating, tag1, tag2=None, clean=False, rated_command=False,
 ):
@@ -1225,6 +1270,12 @@ async def _search_image(
                 guild_limit = 10 * 1024 * 1024
             max_size = min(guild_limit, 10 * 1024 * 1024)
             video_max_size = min(guild_limit, 25 * 1024 * 1024)
+            if rating == 'general':
+                # A complete small result set should cycle rather than deadlock at 50.
+                if attempt == 0 and len(posts) < params['limit']:
+                    eligible = general_candidate_count(posts, wants_video, wants_animation, clean, max_size)
+                    history_limit = min(RECENT_POST_LIMIT, max(0, eligible - 1))
+                random.shuffle(posts)
             for post in posts:
                 if isinstance(post, dict) and str(post.get('id')) in seen_ids:
                     continue
@@ -1255,7 +1306,8 @@ async def _search_image(
                         continue
                     size = post.get('file_size')
                     if isinstance(size, int) and size > video_max_size:
-                        oversized_video = post
+                        if rating != 'general' or oversized_video is None:
+                            oversized_video = post
                         seen_ids.add(str(post['id']))
                         continue
                 elif wants_video or ext not in {'jpg', 'jpeg', 'png', 'gif', 'webp'}:
@@ -1278,7 +1330,7 @@ async def _search_image(
                 continue
             random.shuffle(valid)
             if enhanced:
-                valid = valid[:3]
+                valid = valid[:10] if rating == 'general' else valid[:3]
             # Upload playable original media; preserve audio and avoid image decoding.
             for post, url in valid:
                 ext = post.get('file_ext')
@@ -1293,11 +1345,13 @@ async def _search_image(
                             if response.status != 200:
                                 continue
                             if response.content_length is not None and response.content_length > video_max_size:
-                                oversized_video = post
+                                if rating != 'general' or oversized_video is None:
+                                    oversized_video = post
                                 continue
                             async for chunk in response.content.iter_chunked(65536):
                                 if buffer.tell() + len(chunk) > video_max_size:
-                                    oversized_video = post
+                                    if rating != 'general' or oversized_video is None:
+                                        oversized_video = post
                                     break
                                 buffer.write(chunk)
                             else:
