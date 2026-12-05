@@ -24,11 +24,25 @@ def patch(source):
         "    permitted = {'general': {'g'}, 'sensitive': {'s'}, 'questionable': {'q'}, 'explicit': {'e'}, 'any': {'g', 's'}}.get(key[0], set())\n"
         "    if post.get('rating') not in permitted or general_post_is_recent(key, post):")
     source = replace_once(source,
+        "def general_post_is_recent(key, post):\n"
+        "    keys = general_post_keys(post)\n"
+        "    history = recent_posts_by_search.get(key, ())",
+        "def general_post_is_recent(key, post, history_limit=RECENT_POST_LIMIT):\n"
+        "    keys = general_post_keys(post)\n"
+        "    history = recent_posts_by_search.get(key, ())\n"
+        "    history = tuple(history)[-history_limit:] if history_limit else ()")
+    source = replace_once(source,
+        "async def send_unique_general_post(key, post, sender):",
+        "async def send_unique_general_post(key, post, sender, history_limit=RECENT_POST_LIMIT):")
+    source = replace_once(source,
+        "general_post_is_recent(key, post):",
+        "general_post_is_recent(key, post, history_limit):")
+    source = replace_once(source,
         "    if key[0] == 'general':\n        return general_post_is_recent(key, post)",
-        "    if key[0] in HISTORY_RATINGS:\n        return general_post_is_recent(key, post)")
+        "    if key[0] in HISTORY_RATINGS:\n        return general_post_is_recent(key, post, history_limit)")
     source = replace_once(source,
         "    if key[0] == 'general':\n        return await send_unique_general_post(key, post, sender)",
-        "    if key[0] in HISTORY_RATINGS:\n        return await send_unique_general_post(key, post, sender)")
+        "    if key[0] in HISTORY_RATINGS:\n        return await send_unique_general_post(key, post, sender, history_limit)")
     source = source.replace('Gabii General upload not acknowledged', 'Gabii safe-media upload not acknowledged').replace('Gabii General result recorded:', 'Gabii safe-media result recorded:')
     source = replace_once(source,
         "        selected_rating = getattr(interaction.namespace, 'rating', None)\n"
@@ -48,10 +62,16 @@ def patch(source):
         "            allowed_ratings = {'g', 's'} if rating == 'any' else {RATINGS[rating]}")
     source = replace_once(source,
         "                history_limit = recent_result_limit(result_count)",
-        "                history_limit = RECENT_POST_LIMIT")
+        "                history_limit = min(RECENT_POST_LIMIT, max(0, result_count - 1))")
     source = replace_once(source,
-        "            if count_unavailable and attempt == 0 and len(posts) < params['limit']:",
-        "            if rating not in HISTORY_RATINGS and count_unavailable and attempt == 0 and len(posts) < params['limit']:")
+        "            if count_unavailable and attempt == 0 and len(posts) < params['limit']:\n"
+        "                history_limit = min(recent_result_limit(len(posts)), len(posts) - 1)",
+        "            if attempt == 0 and len(posts) < params['limit']:\n"
+        "                history_limit = min(history_limit, max(0, len(posts) - 1))")
+    source = replace_once(source,
+        "                history_limit = RECENT_POST_LIMIT\n"
+        "                eligible = general_candidate_count(posts, wants_video, wants_animation, clean, max_size)",
+        "                eligible = general_candidate_count(posts, wants_video, wants_animation, clean, max_size)")
     # Preserve the existing permission checks and request handling while
     # randomizing candidate ordering for every rating.
     source = replace_once(source,
@@ -68,7 +88,7 @@ def patch(source):
         raise ValueError('Unexpected rating choices; no changes written.')
     source = source.replace("name='Any (excluding explicit)'", "name='Any (General/Sensitive)'")
     source = source.replace('Repeat avoidance adjusts to the number of matching results; searches under three results can repeat.',
-                            'All five rating options avoid the last 50 results per rating/tag search.')
+                            'All five ratings keep separate histories of up to 50 results; smaller searches cycle when exhausted.')
     ast.parse(source)
     return source
 
