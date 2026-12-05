@@ -8,6 +8,7 @@ import traceback
 import tempfile
 import shutil
 import math
+import sqlite3
 from pathlib import Path
 from urllib.parse import urlsplit, quote, quote_plus
 import time
@@ -731,10 +732,81 @@ MAX_SEARCH_PAGES = 100
 MAX_SEARCH_HISTORIES = 1024
 recent_posts_by_search = OrderedDict()
 pending_posts = set()
+MEDIA_HISTORY_DB_PATH = Path(
+    os.getenv('GABII_MEDIA_HISTORY_DB_PATH', '').strip()
+    or str(Path(__file__).with_name('media_history.sqlite3'))
+).expanduser()
+MEDIA_HISTORY_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+media_history_db = sqlite3.connect(MEDIA_HISTORY_DB_PATH, timeout=5)
+media_history_db.execute(
+    'CREATE TABLE IF NOT EXISTS recent_media ('
+    'search_key TEXT NOT NULL, post_id TEXT NOT NULL, md5 TEXT, '
+    'seen_at INTEGER PRIMARY KEY AUTOINCREMENT, UNIQUE(search_key, post_id))'
+)
+media_history_db.execute(
+    'CREATE INDEX IF NOT EXISTS recent_media_search_seen '
+    'ON recent_media(search_key, seen_at DESC)'
+)
+media_history_db.commit()
 
 
 def media_search_key(rating, tags):
     return rating, tuple(sorted(set(tags)))
+
+
+def result_history_limit(result_count):
+    return (
+        min(RECENT_POST_LIMIT, max(1, result_count - 1))
+        if result_count else RECENT_POST_LIMIT
+    )
+
+
+def serialized_media_search_key(key):
+    return json.dumps([key[0], list(key[1])], separators=(',', ':'))
+
+
+def load_recent_media_history(key):
+    rows = media_history_db.execute(
+        'SELECT post_id, md5 FROM recent_media '
+        'WHERE search_key = ? ORDER BY seen_at DESC LIMIT ?',
+        (serialized_media_search_key(key), RECENT_POST_LIMIT),
+    ).fetchall()
+    history = deque(
+        (
+            history_post_keys({'id': post_id, 'md5': digest})
+            for post_id, digest in reversed(rows)
+        ),
+        maxlen=RECENT_POST_LIMIT,
+    )
+    recent_posts_by_search[key] = history
+    recent_posts_by_search.move_to_end(key)
+    while len(recent_posts_by_search) > MAX_SEARCH_HISTORIES:
+        recent_posts_by_search.popitem(last=False)
+
+
+def persist_media_history(key, post):
+    digest = post.get('md5')
+    if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-fA-F]{32}', digest):
+        digest = None
+    search_key = serialized_media_search_key(key)
+    with media_history_db:
+        media_history_db.execute(
+            'INSERT OR REPLACE INTO recent_media(search_key, post_id, md5) '
+            'VALUES (?, ?, ?)',
+            (search_key, str(post['id']), digest.lower() if digest else None),
+        )
+        media_history_db.execute(
+            'DELETE FROM recent_media WHERE search_key = ? AND seen_at NOT IN '
+            '(SELECT seen_at FROM recent_media WHERE search_key = ? '
+            'ORDER BY seen_at DESC LIMIT ?)',
+            (search_key, search_key, RECENT_POST_LIMIT),
+        )
+        media_history_db.execute(
+            'DELETE FROM recent_media WHERE search_key NOT IN '
+            '(SELECT search_key FROM recent_media GROUP BY search_key '
+            'ORDER BY MAX(seen_at) DESC LIMIT ?)',
+            (MAX_SEARCH_HISTORIES,),
+        )
 
 
 # GABII_STRICT_GENERAL_HISTORY_V2
@@ -774,6 +846,7 @@ async def send_unique_history_post(key, post, sender, history_limit=RECENT_POST_
         if result is False or result is None:
             print('Gabii media upload not acknowledged; history unchanged', flush=True)
             return False
+        persist_media_history(key, post)
         history = recent_posts_by_search.setdefault(key, deque(maxlen=RECENT_POST_LIMIT))
         history.append(keys)
         recent_posts_by_search.move_to_end(key)
@@ -1197,6 +1270,7 @@ async def _search_image(
     auth_headers = basic_auth_headers(DANBOORU_USERNAME, DANBOORU_API_KEY)
     seen_ids = set()
     search_key = media_search_key(rating, tags)
+    load_recent_media_history(search_key)
     rating_filter = 'rating:g,s' if rating == 'any' else f'rating:{rating}'
     history_limit = RECENT_POST_LIMIT
     attempts = 12
@@ -1233,10 +1307,7 @@ async def _search_image(
                 result_count = counts.get('posts') if isinstance(counts, dict) else None
                 if isinstance(result_count, bool) or not isinstance(result_count, int) or result_count < 0:
                     raise ValueError('Invalid post count from Danbooru')
-                history_limit = (
-                    min(RECENT_POST_LIMIT, max(1, result_count - 1))
-                    if result_count else 0
-                )
+                history_limit = result_history_limit(result_count)
                 attempts = min(max(1, (result_count + 24) // 25), MAX_SEARCH_PAGES)
         except (aiohttp.ClientError, asyncio.TimeoutError):
             await error('Could not connect to Danbooru.')
