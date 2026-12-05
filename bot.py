@@ -18,6 +18,7 @@ from collections import deque, OrderedDict
 import aiohttp
 import discord
 from discord import app_commands
+from region_roles import RegionRoles
 from PIL import Image, UnidentifiedImageError
 
 
@@ -786,11 +787,13 @@ AI: Ping @Gabii. Automatic replies every 20 eligible messages. Reads 40 recent c
 class GabiiBot(discord.Client):
     def __init__(self):
         intents = discord.Intents.default()
+        intents.guild_reactions = True
         intents.message_content = ENABLED
         super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions.none())
         self.tree = app_commands.CommandTree(self)
         self.session = None
         self.ai = GabiiAI()
+        self.region_roles = RegionRoles()
 
     async def setup_hook(self):
         self.session = aiohttp.ClientSession(
@@ -804,6 +807,13 @@ class GabiiBot(discord.Client):
 
     async def on_ready(self):
         print(redact_secrets(f'Online: {self.user}; AI enabled: {ENABLED}'), flush=True)
+        await self.region_roles.ready(self, GUILD_ID)
+
+    async def on_raw_reaction_add(self, payload):
+        await self.region_roles.reaction(self, payload, added=True)
+
+    async def on_raw_reaction_remove(self, payload):
+        await self.region_roles.reaction(self, payload, added=False)
 
     async def on_message(self, message):
         await self.ai.on_message(self, message)
