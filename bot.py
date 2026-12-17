@@ -1680,6 +1680,7 @@ if __name__ == '__main__':
     configure_safe_logging()
     try:
         bot.run(TOKEN, log_handler=None)
+<<<<<<< HEAD
     except discord.HTTPException as exc:
         headers = exc.response.headers
         logging.getLogger('gabii').error(
@@ -1688,6 +1689,8 @@ if __name__ == '__main__':
             headers.get('CF-Ray', 'missing'),
         )
         raise SystemExit(1) from None
+=======
+>>>>>>> 462d4421dd49a4513e4bcf5a0384a2098d2ea4f1
     except Exception as exc:
         frames = traceback.extract_tb(exc.__traceback__)
         locations = ' > '.join(f'{frame.name}:{frame.lineno}' for frame in frames[-5:])
