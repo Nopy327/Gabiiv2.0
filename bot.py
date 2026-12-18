@@ -195,6 +195,8 @@ class GabiiAI:
         return True
 
     async def send(self, message, text, text_limit=1800, force_sorrow=False):
+        if discord_paused():
+            return
         text, mood = split_ai_reply(redact_secrets(text or ""))
         text = redact_secrets(text)
         if force_sorrow:
@@ -223,7 +225,7 @@ class GabiiAI:
                         emoji, nonce=f"{message.id}-e", allowed_mentions=mentions,
                     )
                 except discord.HTTPException as exc:
-                    print(f"Gabii emoji send failed: {exc.status}", flush=True)
+                    report_failure('AI emoji', exc)
             else:
                 await message.reply(
                     emoji, mention_author=False, nonce=message.id,
@@ -254,7 +256,9 @@ class GabiiAI:
                     older.append(row)
                 if len(rows) >= HISTORY_LIMIT - 1 and len(older) >= PERSON_HISTORY_LIMIT:
                     break
-        except (discord.HTTPException, asyncio.TimeoutError):
+        except (discord.HTTPException, asyncio.TimeoutError) as exc:
+            if isinstance(exc, discord.HTTPException) and exc.status == 429:
+                raise
             print("Gabii could not read channel history", flush=True)
         return json.dumps({
             "current_speaker": redact_secrets(message.author.display_name)[:80],
@@ -273,7 +277,9 @@ class GabiiAI:
         if not isinstance(original, discord.Message):
             try:
                 original = await message.channel.fetch_message(ref.message_id)
-            except discord.HTTPException:
+            except discord.HTTPException as exc:
+                if exc.status == 429:
+                    raise
                 return None
         return original
 
@@ -544,11 +550,12 @@ class GabiiAI:
                         owner_command=message.author.id == OWNER_ID)
                 await self.send(message, reply or "hm try again later")
             except (aiohttp.ClientError, TimeoutError, ValueError, discord.HTTPException) as exc:
-                print(f"Gabii AI error: {type(exc).__name__}", flush=True)
+                if report_failure('AI direct reply', exc) or discord_paused():
+                    return
                 try:
                     await self.send(message, "eh? something went wrong try later")
-                except discord.HTTPException:
-                    pass
+                except discord.HTTPException as fallback:
+                    report_failure('AI fallback', fallback)
             return
 
         if (not content and not self.image_urls(message)) or content.startswith("/"):
@@ -562,7 +569,7 @@ class GabiiAI:
             try:
                 await self.send(message, "", force_sorrow=True)
             except discord.HTTPException as exc:
-                print(f"Gabii sorrow send failed: {exc.status}", flush=True)
+                report_failure('AI reaction', exc)
             return
         if not due:
             return
@@ -578,7 +585,7 @@ class GabiiAI:
             if insult or (reply and reply.upper() != "SKIP"):
                 await self.send(target, reply or "", text_limit=450, force_sorrow=insult)
         except (aiohttp.ClientError, TimeoutError, ValueError, discord.HTTPException) as exc:
-            print(f"Gabii AI error: {type(exc).__name__}", flush=True)
+            report_failure('AI automatic reply', exc)
 
 # GABII_DIAGNOSTICS_V1
 _required_settings = (
@@ -635,8 +642,55 @@ def redact_secrets(value):
     return CREDENTIAL_FIELD.sub(r'\1[REDACTED]', text)
 
 
+# Keep the gateway connected while pausing new work during a Cloudflare block.
+_discord_resume_at = 0.0
+
+
+def discord_paused():
+    return time.monotonic() < _discord_resume_at
+
+
+def report_failure(stage, exc):
+    """Report only safe metadata. Return True if a Discord request hit a 429."""
+    global _discord_resume_at
+    log = logging.getLogger('gabii')
+    if not isinstance(exc, discord.HTTPException):
+        log.warning('%s failed: %s', stage, type(exc).__name__)
+        return False
+    headers = exc.response.headers
+    retry = headers.get('Retry-After')
+    limited = exc.status == 429
+    html = 'text/html' in headers.get('Content-Type', '').lower()
+    cloudflare = limited and (html or '1015' in str(exc.text)[:4096])
+    log.warning('%s HTTP=%s code=%s Retry-After=%s CF-Ray=%s HTML=%s',
+                stage, exc.status, exc.code, retry or 'missing',
+                headers.get('CF-Ray', 'missing'), html)
+    if cloudflare or (limited and headers.get('X-RateLimit-Global') == 'true'):
+        try:
+            delay = float(retry)
+            if not math.isfinite(delay) or delay <= 0:
+                raise ValueError
+        except (ValueError, TypeError):
+            delay = 300.0  # Local precaution, not an estimate of block duration.
+        _discord_resume_at = max(_discord_resume_at, time.monotonic() + delay)
+        log.warning('Pausing new commands and AI for %.0fs. No automatic replay.',
+                    _discord_resume_at - time.monotonic())
+    return limited
+
+
+class GabiiTree(app_commands.CommandTree):
+    async def interaction_check(self, interaction):
+        return not discord_paused()
+
+
 class RedactingFormatter(logging.Formatter):
     def format(self, record):
+        # discord.py logs autocomplete exceptions directly, bypassing tree.error.
+        if record.name == 'discord.app_commands.tree' and record.exc_info:
+            exc = record.exc_info[1]
+            if isinstance(exc, discord.HTTPException):
+                report_failure('Discord interaction', exc)
+                return 'Gabii: interaction failed, omitted response body.'
         return redact_secrets(super().format(record))
 
 
@@ -886,7 +940,7 @@ class GabiiBot(discord.Client):
         intents.guild_reactions = True
         intents.message_content = ENABLED
         super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions.none())
-        self.tree = app_commands.CommandTree(self)
+        self.tree = GabiiTree(self)
         self.session = None
         self.ai = GabiiAI()
         self.region_roles = RegionRoles()
@@ -902,7 +956,7 @@ class GabiiBot(discord.Client):
         await self.tree.sync(guild=discord.Object(id=GUILD_ID))
 
     async def on_ready(self):
-        print(redact_secrets(f'Online: {self.user}; AI enabled: {ENABLED}'), flush=True)
+        print(redact_secrets(f'Online: {self.user}; AI enabled: {ENABLED}; rate guard v1'), flush=True)
         await self.region_roles.ready(self, GUILD_ID)
 
     async def on_raw_reaction_add(self, payload):
@@ -912,7 +966,12 @@ class GabiiBot(discord.Client):
         await self.region_roles.reaction(self, payload, added=False)
 
     async def on_message(self, message):
-        await self.ai.on_message(self, message)
+        if discord_paused():
+            return
+        try:
+            await self.ai.on_message(self, message)
+        except discord.HTTPException as exc:
+            report_failure('AI message', exc)
 
     async def close(self):
         if self.session:
@@ -1207,6 +1266,8 @@ async def send_compressed_video(interaction, post, limit, clean):
                 return True
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError,
                 TypeError, KeyError, discord.HTTPException) as exc:
+            if isinstance(exc, discord.HTTPException) and exc.status == 429:
+                raise
             print(f'Gabii video compression failed: {type(exc).__name__}', flush=True)
             return False
 
@@ -1619,7 +1680,9 @@ async def _search_image(
             await error('No suitable image found after the available searches.' if clean else 'No matching medium or large image found after the available searches.')
     except (aiohttp.ClientError, asyncio.TimeoutError):
         await error(f'Could not connect to Danbooru.')
-    except discord.HTTPException:
+    except discord.HTTPException as exc:
+        if exc.status == 429:
+            raise
         await error('Discord could not upload the image.')
     except (ValueError, TypeError, KeyError):
         await error(f'Invalid response from Danbooru.')
@@ -1659,6 +1722,11 @@ async def command_error(interaction, error):
     if interaction.type == discord.InteractionType.autocomplete:
         return
     original = getattr(error, 'original', error)
+    if isinstance(original, discord.HTTPException) and original.status == 429:
+        report_failure('Slash command', original)
+        return
+    if discord_paused():
+        return
     if isinstance(original, discord.HTTPException) and original.code in {40060, 10062}:
         return
     if isinstance(error, app_commands.CommandOnCooldown):
@@ -1671,16 +1739,18 @@ async def command_error(interaction, error):
         else:
             print(type(error).__name__, flush=True)
         message = 'An unexpected error occurred.'
-    if interaction.response.is_done():
-        await interaction.followup.send(message, ephemeral=True)
-    else:
-        await interaction.response.send_message(message, ephemeral=True)
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+    except discord.HTTPException as exc:
+        report_failure('Slash command error reply', exc)
 
 if __name__ == '__main__':
     configure_safe_logging()
     try:
         bot.run(TOKEN, log_handler=None)
-<<<<<<< HEAD
     except discord.HTTPException as exc:
         headers = exc.response.headers
         logging.getLogger('gabii').error(
@@ -1689,8 +1759,6 @@ if __name__ == '__main__':
             headers.get('CF-Ray', 'missing'),
         )
         raise SystemExit(1) from None
-=======
->>>>>>> 462d4421dd49a4513e4bcf5a0384a2098d2ea4f1
     except Exception as exc:
         frames = traceback.extract_tb(exc.__traceback__)
         locations = ' > '.join(f'{frame.name}:{frame.lineno}' for frame in frames[-5:])
